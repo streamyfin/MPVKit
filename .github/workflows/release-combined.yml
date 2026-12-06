@@ -4,8 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release tag name'
-        default: '0.41.0-av5'
+        description: 'Release tag name (defaults to s.version in MPVKit.podspec)'
+        default: ''
   pull_request:
     branches:
       - main
@@ -29,7 +29,8 @@ jobs:
         run: |
           VERSION="$INPUT_VERSION"
           if [ -z "$VERSION" ]; then
-            VERSION="0.41.0-av5"
+            # The podspec names the release apps download, so the version is bumped there.
+            VERSION=$(sed -n "s/^ *s\.version *= *'\([^']*\)'.*/\1/p" MPVKit.podspec)
           fi
           echo "RELEASE_VERSION=$VERSION" >> "$GITHUB_ENV"
 
@@ -37,6 +38,34 @@ jobs:
         run: |
           brew install autoconf automake libtool ninja
           pipx install meson==1.4.2
+
+      # Only a version without a release is published. Anything else builds
+      # without uploading, so a merge can never replace a binary that apps
+      # already download under an existing tag.
+      - name: Decide whether to publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ -z "$RELEASE_VERSION" ]; then
+            echo "::error::No release version: s.version not found in MPVKit.podspec"
+            exit 1
+          fi
+          PUBLISH=false
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            echo "Pull request: building without publishing."
+          elif gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_VERSION" --silent 2> "$RUNNER_TEMP/release-lookup.err"; then
+            echo "::warning::Release $RELEASE_VERSION already exists: building without publishing. Bump s.version in MPVKit.podspec to release."
+          elif grep -q "HTTP 404" "$RUNNER_TEMP/release-lookup.err"; then
+            PUBLISH=true
+            echo "Release $RELEASE_VERSION does not exist yet: it will be published."
+          else
+            # Unsure whether the release exists, so never risk replacing it.
+            cat "$RUNNER_TEMP/release-lookup.err"
+            echo "::error::Could not check whether release $RELEASE_VERSION exists"
+            exit 1
+          fi
+          echo "PUBLISH=$PUBLISH" >> "$GITHUB_ENV"
 
       - name: Show Xcode version
         run: |
@@ -50,7 +79,7 @@ jobs:
         run: ./Sources/BuildScripts/create-combined-framework.sh
 
       - name: Upload binary to GitHub Release
-        if: github.event_name != 'pull_request'
+        if: env.PUBLISH == 'true'
         uses: softprops/action-gh-release@v2
         with:
           name: ${{ env.RELEASE_VERSION }}
