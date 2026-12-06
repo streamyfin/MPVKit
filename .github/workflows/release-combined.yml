@@ -70,4 +70,4 @@ jobs:
             * avfoundation audio output is still built but should NOT be used on
               tvOS: its clock carries no device-latency term, which stutters
               video over HDMI. audiounit is the default and the right choice.
-            * mpv v0.41.0, FFmpeg n8.1.2, iOS and tvOS 15.0 or later
+            * mpv v0.41.0, FFmpeg n9.0.2, iOS and tvOS 15.0 or later
