@@ -19,8 +19,8 @@ Pod::Spec.new do |s|
   s.author           = { 'streamyfin' => 'https://github.com/streamyfin' }
   s.source           = { :http => 'https://github.com/streamyfin/MPVKit/releases/download/0.41.0-av5/MPVKit.xcframework.zip' }
 
-  s.ios.deployment_target  = '14.0'
-  s.tvos.deployment_target = '14.0'
+  s.ios.deployment_target  = '15.0'
+  s.tvos.deployment_target = '15.0'
 
   s.static_framework = true
   s.requires_arc = true
