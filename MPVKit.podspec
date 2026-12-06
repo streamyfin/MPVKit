@@ -17,7 +17,8 @@ Pod::Spec.new do |s|
   s.homepage         = 'https://github.com/streamyfin/MPVKit'
   s.license          = { :type => 'GPL-3.0', :text => 'GPL-3.0. See https://www.gnu.org/licenses/gpl-3.0.html' }
   s.author           = { 'streamyfin' => 'https://github.com/streamyfin' }
-  s.source           = { :http => 'https://github.com/streamyfin/MPVKit/releases/download/0.41.0-av5/MPVKit.xcframework.zip' }
+  # Follows s.version, the version the release workflow publishes.
+  s.source           = { :http => "https://github.com/streamyfin/MPVKit/releases/download/#{s.version}/MPVKit.xcframework.zip" }
 
   s.ios.deployment_target  = '14.0'
   s.tvos.deployment_target = '14.0'

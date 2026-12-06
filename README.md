@@ -94,49 +94,13 @@ For a faster iteration loop on libmpv source changes only (skips rebuilding FFmp
 
 ## Releasing a New Version
 
-This fork ships as a single combined `MPVKit.xcframework.zip` consumed via Swift Package Manager. The release flow is:
+Releases are built on GitHub Actions by [release-combined.yml](.github/workflows/release-combined.yml). Apps take them through [MPVKit.podspec](MPVKit.podspec), read at the release tag, which downloads the release's `MPVKit.xcframework.zip`.
 
-```bash
-# 1. Clean GPL build for all supported platforms
-#    (produces dist/MPVKit-combined/MPVKit.xcframework.zip)
-make gpl platform=ios,tvos,tvsimulator,isimulator
+1. Set the new version in `s.version` in `MPVKit.podspec` (for example `0.41.0-av6`), and update the release notes in the workflow if needed.
+2. Merge into `avfoundation-ao-tvos`. The push builds the combined xcframework (about 25 minutes) and, since that version has no release yet, creates the tag and a pre-release with `MPVKit.xcframework.zip`.
+3. Point the app at `https://raw.githubusercontent.com/streamyfin/MPVKit/<version>/MPVKit.podspec`.
 
-# 2. Get the SPM checksum for the produced zip
-swift package compute-checksum dist/MPVKit-combined/MPVKit.xcframework.zip
-```
-
-Paste both the new tag URL and the checksum into the `MPVKit` `binaryTarget` in [Package.swift](Package.swift):
-
-```swift
-.binaryTarget(
-    name: "MPVKit",
-    url: "https://github.com/Alexk2309/MPVKit-ios/releases/download/<TAG>/MPVKit.xcframework.zip",
-    checksum: "<CHECKSUM_FROM_STEP_2>"
-),
-```
-
-Then commit, tag, push, create the GitHub release, and upload the zip:
-
-```bash
-# 3. Commit the Package.swift update and create the tag
-git add Package.swift
-git commit -m "Release <TAG>"
-git tag <TAG>
-git push origin main
-git push origin <TAG>
-
-# 4. Create the GitHub release (one-time per tag)
-gh release create <TAG> \
-    --repo Alexk2309/MPVKit-ios \
-    --prerelease \
-    --title <TAG> \
-    --notes "Release notes here"
-
-# 5. Upload the framework zip
-./scripts/upload-framework.sh <TAG>
-```
-
-Once uploaded, downstream consumers can `swift package update` (or have Xcode resolve packages) to pull the new version.
+A push whose version already has a release only builds: a published binary is never replaced. Pull requests build without publishing. Running the workflow by hand from the Actions tab follows the same rule, with an optional version.
 
 ## Use the Local Build in the Demo Apps
 
