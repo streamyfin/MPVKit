@@ -7,8 +7,8 @@ Subject: [PATCH] Add avfoundation support
  meson.build                 |    8 +
  meson.options               |    1 +
  video/out/vo.c              |    8 +
- video/out/vo_avfoundation.m | 1281 +++++++++++++++++++++++++++++++++++
- 4 files changed, 1298 insertions(+)
+ video/out/vo_avfoundation.m | 1308 +++++++++++++++++++++++++++++++++++
+ 4 files changed, 1325 insertions(+)
  create mode 100644 video/out/vo_avfoundation.m
 
 diff --git a/meson.build b/meson.build
@@ -73,7 +73,7 @@ new file mode 100644
 index 0000000000..8155d7a0e8
 --- /dev/null
 +++ b/video/out/vo_avfoundation.m
-@@ -0,0 +1,1281 @@
+@@ -0,0 +1,1308 @@
 +/*
 + * This file is part of mpv.
 + *
@@ -164,6 +164,11 @@ index 0000000000..8155d7a0e8
 +    
 +    // Display resolution for scaling subtitles (0 = no upscaling)
 +    int display_height;
++
++    // Stamp of the last frame enqueued (timebase seconds' CMTime); stamps never go backwards
++    // between flushes. Invalid when nothing was enqueued since the last flush.
++    CMTime last_stamp;
++    bool sched_logged;
 +};
 +
 +// Helper to sync OSD layer frame with display layer bounds
@@ -1079,6 +1084,22 @@ index 0000000000..8155d7a0e8
 +        // Create and enqueue sample buffer
 +        CMTimebaseRef timebase = [p->displayLayer controlTimebase];
 +        CMTime presentationTime = timebase ? CMTimebaseGetTime(timebase) : kCMTimeInvalid;
++        if (timebase) {
++            // The timebase runs at rate 1 and is not written by the app. Stamp the frame with
++            // the time mpv wants it shown: now + (scheduled realtime - realtime now).
++            int64_t now_ns = mp_time_ns();
++            if (frame->pts > 0 && frame->pts > now_ns) {
++                presentationTime = CMTimeAdd(presentationTime,
++                    CMTimeMake(frame->pts - now_ns, 1000000000));
++            }
++            if (CMTIME_IS_VALID(p->last_stamp) && CMTimeCompare(presentationTime, p->last_stamp) < 0)
++                presentationTime = p->last_stamp;
++            p->last_stamp = presentationTime;
++            if (!p->sched_logged) {
++                p->sched_logged = true;
++                MP_VERBOSE(vo, "presenting frames at their scheduled time\n");
++            }
++        }
 +        
 +        CMSampleTimingInfo info = {
 +            .presentationTimeStamp = presentationTime,
@@ -1194,6 +1215,8 @@ index 0000000000..8155d7a0e8
 +    // frames with different dimensions must be cleared. Otherwise, the PiP window
 +    // won't resize to match the new video dimensions.
 +    [p->displayLayer flushAndRemoveImage];
++    p->last_stamp = kCMTimeInvalid;
++    p->sched_logged = false;
 +    
 +    // Clear subtitles when video configuration changes
 +    clear_subtitle_state(vo);
@@ -1208,6 +1231,7 @@ index 0000000000..8155d7a0e8
 +    
 +    mp_image_unrefp(&p->next_image);
 +    [p->displayLayer flushAndRemoveImage];
++    p->last_stamp = kCMTimeInvalid;
 +    
 +    if (p->cachedSubtitleImage) {
 +        CGImageRelease(p->cachedSubtitleImage);
@@ -1264,6 +1288,7 @@ index 0000000000..8155d7a0e8
 +        // still clear the image via reconfig()/uninit().
 +        clear_subtitle_state(vo);
 +        [p->displayLayer flush];
++        p->last_stamp = kCMTimeInvalid;
 +        return VO_TRUE;
 +    case VOCTRL_REDRAW:
 +        /* Force an immediate OSD render/update while paused. */
@@ -1294,6 +1319,8 @@ index 0000000000..8155d7a0e8
 +                if (composited) {
 +                    CMTimebaseRef timebase = [p->displayLayer controlTimebase];
 +                    CMTime presentationTime = timebase ? CMTimebaseGetTime(timebase) : kCMTimeInvalid;
++                    if (timebase)
++                        p->last_stamp = presentationTime;
 +                    CMSampleTimingInfo info = {
 +                        .presentationTimeStamp = presentationTime,
 +                        .duration = kCMTimeInvalid,
