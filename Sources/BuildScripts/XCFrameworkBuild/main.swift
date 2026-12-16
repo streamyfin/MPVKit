@@ -37,34 +37,10 @@ do {
     try BuildUchardet().buildALL()
     try BuildLuaJIT().buildALL()
     try BuildMPV().buildALL()
-    
-    // Create combined framework (bundles everything into one MPVKit.xcframework)
     try BuildCombinedFramework().build()
 } catch {
     print(error.localizedDescription)
     exit(1)
-}
-
-/// Builds the combined MPVKit.xcframework by running the shell script
-private class BuildCombinedFramework {
-    func build() throws {
-        print("")
-        print("==============================================")
-        print("  Creating Combined MPVKit.xcframework")
-        print("==============================================")
-        
-        // URL.currentDirectory is dist/, so go up one level to project root
-        let projectRoot = URL.currentDirectory.deletingLastPathComponent()
-        let scriptPath = projectRoot.appendingPathComponent("create-combined-framework.sh")
-        
-        if FileManager.default.fileExists(atPath: scriptPath.path) {
-            try Utility.launch(path: "/bin/bash", arguments: [scriptPath.path], currentDirectoryURL: projectRoot)
-            print("✓ Combined framework created at dist/MPVKit-combined/")
-        } else {
-            print("⚠ create-combined-framework.sh not found at \(scriptPath.path)")
-            print("  Skipping combined framework creation")
-        }
-    }
 }
 
 
@@ -73,49 +49,49 @@ enum Library: String, CaseIterable {
     var version: String {
         switch self {
         case .libmpv:
-            return "v0.40.0"
+            return "v0.42.0"
         case .FFmpeg:
-            return "n8.0"
+            return "n9.1"
         case .openssl:
-            return "3.3.2-xcode"
+            return "3.3.5"
         case .gnutls:
-            return "3.8.8-xcode"
+            return "3.8.11"
         case .nettle:
-            return "3.8.8-xcode"
+            return "3.8.11"
         case .gmp:
-            return "3.8.8-xcode"
+            return "3.8.11"
         case .libass:
-            return "0.17.4"
+            return "0.17.5"
         case .libunibreak:
-            return "0.17.4"
+            return "0.17.5"
         case .libfreetype:
-            return "0.17.4"
+            return "0.17.5"
         case .libfribidi:
-            return "0.17.4"
+            return "0.17.5"
         case .libharfbuzz:
-            return "0.17.4"
+            return "0.17.5"
         case .libsmbclient:
-            return "4.15.13-xcode"
+            return "4.15.13-2512"
         case .libdav1d:    // AV1 decoding
-            return "1.5.2-xcode"
+            return "1.5.3"
         case .lcms2:
-            return "2.16.0-xcode"
+            return "2.17.0"
         case .libplacebo:
-            return "7.351.0-xcode"
+            return "7.387.0"
         case .libdovi:
-            return "3.3.1-xcode"
+            return "3.3.2"
         case .vulkan:
-            return "1.4.0-xcode"
+            return "1.4.2"
         case .libshaderc:  // compiling GLSL (OpenGL Shading Language) shaders into SPIR-V (Standard Portable Intermediate Representation - Vulkan) code
-            return "2025.4.0-xcode"
+            return "2025.5.0"
         case .libuchardet:
-            return "0.0.8-xcode"
+            return "0.0.8"
         case .libbluray:
-            return "1.3.4-xcode"
+            return "1.4.0"
         case .libluajit:
-            return "2.1.0-xcode"
+            return "2.1.0-fix"
         case .libuavs3d:
-            return "1.2.1-xcode"
+            return "1.2.1-fix"
         }
     }
 
@@ -421,6 +397,9 @@ private class BuildMPV: BaseBuild {
             "-Djpeg=disabled",
             "-Dvapoursynth=disabled",
             "-Drubberband=disabled",
+            // mpv 0.42 libcurl backend (HTTP/2, HTTP/3, connection reuse) is opt-in;
+            // keep the FFmpeg lavf networking path for deterministic cross-builds.
+            "-Dlibcurl=disabled",
         ]
         if BaseBuild.options.enableGPL {
             array.append("-Dgpl=true")
@@ -451,12 +430,14 @@ private class BuildMPV: BaseBuild {
             array.append("-Dvideotoolbox-pl=enabled")
             array.append("-Dswift-build=disabled")
             array.append("-Daudiounit=enabled")
-            array.append("-Davfoundation=disabled")
+            // Enable the avfoundation AO (AVSampleBufferAudioRenderer) on iOS/tvOS.
+            // CoreAudio HAL (AudioObject*) is macOS-only, so keep coreaudio off.
+            array.append("-Davfoundation=enabled")
             array.append("-Dvo-avfoundation=enabled")
+            array.append("-Dcoreaudio=disabled")
             array.append("-Dlua=disabled")
             if platform == .maccatalyst {
                 array.append("-Dcocoa=disabled")
-                array.append("-Dcoreaudio=disabled")
             } else if platform == .xros || platform == .xrsimulator {
                 array.append("-Dios-gl=disabled")
             } else {
@@ -483,20 +464,19 @@ private class BuildFFMPEG: BaseBuild {
         if Utility.shell("which sdl2-config") == nil {
             Utility.shell("brew install sdl2")
         }
+        // FFmpeg n9.0+ compiles Vulkan shaders at build time via glslc (spirv_compiler).
+        // Previously spirv_compiler came from runtime libshaderc/libglslang, now removed.
+        if Utility.shell("which glslc") == nil, Utility.shell("which glslangValidator") == nil, Utility.shell("which glslang") == nil {
+            Utility.shell("brew install glslang")
+        }
 
         let lldbFile = URL.currentDirectory + "LLDBInitFile"
         try? FileManager.default.removeItem(at: lldbFile)
         FileManager.default.createFile(atPath: lldbFile.path, contents: nil, attributes: nil)
         let path = directoryURL + "libavcodec/videotoolbox.c"
         if let data = FileManager.default.contents(atPath: path.path), var str = String(data: data, encoding: .utf8) {
-            var lines = str.components(separatedBy: .newlines)
-            for (index, line) in lines.enumerated() {
-                if line.contains("kCVPixelBufferIOSurfaceOpenGLTextureCompatibilityKey") {
-                    lines.insert("    CFDictionarySetValue(buffer_attributes, kCVPixelBufferMetalCompatibilityKey, kCFBooleanTrue);", at: index + 2)
-                    break
-                }
-            }
-            str = lines.joined(separator: "\n")
+            str = str.replacingOccurrences(of: "kCVPixelBufferOpenGLESCompatibilityKey", with: "kCVPixelBufferMetalCompatibilityKey")
+            str = str.replacingOccurrences(of: "kCVPixelBufferIOSurfaceOpenGLTextureCompatibilityKey", with: "kCVPixelBufferMetalCompatibilityKey")
             try? str.write(toFile: path.path, atomically: true, encoding: .utf8)
         }
     }
@@ -573,7 +553,8 @@ private class BuildFFMPEG: BaseBuild {
         try FileManager.default.copyItem(at: buildURL + "config.h", to: prefix + "include/libavcodec/config.h")
         try FileManager.default.copyItem(at: buildURL + "config.h", to: prefix + "include/libavformat/config.h")
         try FileManager.default.copyItem(at: buildURL + "src/libavutil/getenv_utf8.h", to: prefix + "include/libavutil/getenv_utf8.h")
-        try FileManager.default.copyItem(at: buildURL + "src/libavutil/libm.h", to: prefix + "include/libavutil/libm.h")
+        // libavutil/libm.h was removed in FFmpeg n9.1 (it only wrapped
+        // math.h/mathematics.h; internal.h now includes them directly).
         try FileManager.default.copyItem(at: buildURL + "src/libavutil/thread.h", to: prefix + "include/libavutil/thread.h")
         try FileManager.default.copyItem(at: buildURL + "src/libavutil/intmath.h", to: prefix + "include/libavutil/intmath.h")
         try FileManager.default.copyItem(at: buildURL + "src/libavutil/mem_internal.h", to: prefix + "include/libavutil/mem_internal.h")
@@ -637,15 +618,17 @@ private class BuildFFMPEG: BaseBuild {
         } else {
             arguments.append("--disable-programs")
         }
-        
-        // Enable AVFoundation for camera/microphone capture on Apple platforms
-        if platform == .ios || platform == .isimulator || platform == .macos || platform == .tvos || platform == .tvsimulator || platform == .maccatalyst {
-            arguments.append("--enable-indev=avfoundation")
-        }
         //        if platform == .isimulator || platform == .tvsimulator {
         //            arguments.append("--assert-level=1")
         //        }
-        var dependencyLibrary = [Library.gmp, .gnutls, .libfreetype, .libharfbuzz, .libfribidi, .libass, .vulkan, .libshaderc, .lcms2, .libplacebo, .libdav1d, .libuavs3d]
+        // FFmpeg n9.0 removed --enable-libshaderc/--enable-libglslang (commit 062de19).
+        // Vulkan shaders are now compiled at build time via glslc (spirv_compiler),
+        // so don't pass libshaderc to FFmpeg. libshaderc is still built for libplacebo/mpv.
+        // FFmpeg n9.1 autodetects libcurl (EXTERNAL_AUTODETECT_LIBRARY_LIST);
+        // disable it to avoid linking the host system libcurl in cross-builds.
+        // The existing http/https/ftp protocols remain available.
+        arguments.append("--disable-libcurl")
+        var dependencyLibrary = [Library.gmp, .gnutls, .libfreetype, .libharfbuzz, .libfribidi, .libass, .vulkan, .lcms2, .libplacebo, .libdav1d, .libuavs3d]
         if BaseBuild.options.enableGPL {
             dependencyLibrary += [.libsmbclient]
         }
@@ -674,7 +657,7 @@ private class BuildFFMPEG: BaseBuild {
         if framework == "Libavcodec" {
             return ["xvmc", "vdpau", "qsv", "dxva2", "d3d11va", "d3d12va"]
         } else if framework == "Libavutil" {
-            return ["hwcontext_vulkan", "hwcontext_vdpau", "hwcontext_vaapi", "hwcontext_qsv", "hwcontext_opencl", "hwcontext_dxva2", "hwcontext_d3d11va", "hwcontext_d3d12va", "hwcontext_cuda"]
+            return ["hwcontext_vulkan", "hwcontext_vdpau", "hwcontext_vaapi", "hwcontext_qsv", "hwcontext_opencl", "hwcontext_dxva2", "hwcontext_d3d11va", "hwcontext_d3d12va", "hwcontext_cuda", "hwcontext_amf"]
         } else {
             return super.frameworkExcludeHeaders(framework)
         }
@@ -685,7 +668,7 @@ private class BuildFFMPEG: BaseBuild {
         "--disable-armv5te", "--disable-armv6", "--disable-armv6t2",
         "--disable-bzlib", "--disable-gray", "--disable-iconv", "--disable-linux-perf",
         "--disable-shared", "--disable-small", "--disable-symver", "--disable-xlib",
-        "--enable-cross-compile", "--enable-libxml2", "--enable-nonfree",
+        "--enable-cross-compile", "--enable-libxml2",
         "--enable-optimizations", "--enable-pic", "--enable-runtime-cpudetect", "--enable-static", "--enable-thumb", "--enable-version3",
         "--pkg-config-flags=--static",
         // Documentation options:
@@ -704,7 +687,7 @@ private class BuildFFMPEG: BaseBuild {
         // ,"--disable-rdft"
         // ,"--disable-fft"
         // Hardware accelerators:
-        "--disable-d3d11va", "--disable-d3d12va", "--disable-dxva2", "--disable-vaapi", "--disable-vdpau",
+        "--disable-amf", "--disable-d3d11va", "--disable-d3d12va", "--disable-dxva2", "--disable-vaapi", "--disable-vdpau",
         // Individual component options:
         // ,"--disable-everything"
         // ./configure --list-muxers
@@ -759,7 +742,7 @@ private class BuildFFMPEG: BaseBuild {
         "--enable-decoder=amr*", "--enable-decoder=ape", "--enable-decoder=cook",
         "--enable-decoder=dca", "--enable-decoder=dolby_e", "--enable-decoder=eac3*", "--enable-decoder=flac",
         "--enable-decoder=mp1*", "--enable-decoder=mp2*", "--enable-decoder=mp3*", "--enable-decoder=opus",
-        "--enable-decoder=pcm*", "--enable-decoder=sonic",
+        "--enable-decoder=pcm*",
         "--enable-decoder=truehd", "--enable-decoder=tta", "--enable-decoder=vorbis", "--enable-decoder=wma*",
         // 字幕
         "--enable-decoder=ass", "--enable-decoder=ccaption", "--enable-decoder=dvbsub", "--enable-decoder=dvdsub",
@@ -925,6 +908,10 @@ private class BuildShaderc: ZipBaseBuild {
 private class BuildVulkan: ZipBaseBuild {
     init() {
         super.init(library: .vulkan)
+    }
+
+    override func frameworks() throws -> [String] {
+        ["MoltenVK"]
     }
 
     override func buildALL() throws {

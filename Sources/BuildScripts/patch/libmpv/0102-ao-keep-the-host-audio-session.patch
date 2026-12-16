@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gauvain <contact@uruk.dev>
+Date: Wed, 16 Dec 2026 07:13:53 +0100
+Subject: [PATCH] ao_audiounit, ao_avfoundation: keep a session the host
+ configured
+
+Both outputs set the playback category and the movie playback mode when
+they open, and deactivate the session when they close. Setting the
+category again resets the route sharing policy, so a host that asked for
+long-form audio (AirPlay buffering) or a spoken audio mode loses it each
+time audio starts, and loses its active session when audio stops.
+
+When the session is already in playback with a policy or a mode these
+outputs never set, the host owns it: leave its category and mode alone
+on open, and leave it active on close or on error. The check runs each
+time, because the host changes the session while the output is open.
+---
+ audio/out/ao_audiounit.m    | 14 ++++++++++++--
+ audio/out/ao_avfoundation.m | 33 +++++++++++++++++++++++----------
+ audio/out/ao_host_session.h | 32 ++++++++++++++++++++++++++++++++
+ 3 files changed, 67 insertions(+), 12 deletions(-)
+ create mode 100644 audio/out/ao_host_session.h
+
+diff --git a/audio/out/ao_audiounit.m b/audio/out/ao_audiounit.m
+index 8f3bea4..8eeda8c 100644
+--- a/audio/out/ao_audiounit.m
++++ b/audio/out/ao_audiounit.m
+@@ -30,6 +30,10 @@
+ #import <AVFoundation/AVFoundation.h>
+ #import <mach/mach_time.h>
+ 
++#if TARGET_OS_IPHONE
++#include "ao_host_session.h"
++#endif
++
+ struct priv {
+     AudioUnit audio_unit;
+     double device_latency;
+@@ -120,8 +124,11 @@ static bool init_audiounit(struct ao *ao)
+         options |= AVAudioSessionCategoryOptionMixWithOthers;
+     }
+ 
+-    [instance setCategory:AVAudioSessionCategoryPlayback withOptions:options error:nil];
+-    [instance setMode:AVAudioSessionModeMoviePlayback error:nil];
++    // A session the host configured keeps its category, policy and mode.
++    if (!host_owns_session(instance)) {
++        [instance setCategory:AVAudioSessionCategoryPlayback withOptions:options error:nil];
++        [instance setMode:AVAudioSessionModeMoviePlayback error:nil];
++    }
+     [instance setActive:YES error:nil];
+     [instance setPreferredOutputNumberOfChannels:prefChannels error:nil];
+ 
+@@ -261,6 +268,9 @@ static void uninit(struct ao *ao)
+     AudioUnitUninitialize(p->audio_unit);
+     AudioComponentInstanceDispose(p->audio_unit);
+ 
++    // The host deactivates its own session when it is done with it.
++    if (host_owns_session(AVAudioSession.sharedInstance))
++        return;
+     [AVAudioSession.sharedInstance
+         setActive:NO
+         withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index c13f601..c4ddf57 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -31,6 +31,10 @@
+ #import <CoreFoundation/CoreFoundation.h>
+ #import <CoreMedia/CoreMedia.h>
+ 
++#if TARGET_OS_IPHONE
++#include "audio/out/ao_host_session.h"
++#endif
++
+ 
+ @interface AVObserver : NSObject {
+     struct ao *ao;
+@@ -224,8 +228,11 @@ static int init(struct ao *ao)
+     AVAudioSession *instance = AVAudioSession.sharedInstance;
+     NSInteger maxChannels = instance.maximumOutputNumberOfChannels;
+     NSInteger prefChannels = MIN(maxChannels, ao->channels.num);
+-    [instance setCategory:AVAudioSessionCategoryPlayback error:nil];
+-    [instance setMode:AVAudioSessionModeMoviePlayback error:nil];
++    // A session the host configured keeps its category, policy and mode.
++    if (!host_owns_session(instance)) {
++        [instance setCategory:AVAudioSessionCategoryPlayback error:nil];
++        [instance setMode:AVAudioSessionModeMoviePlayback error:nil];
++    }
+     [instance setActive:YES error:nil];
+     [instance setPreferredOutputNumberOfChannels:prefChannels error:nil];
+ #endif
+@@ -323,10 +330,13 @@ static int init(struct ao *ao)
+     if (p->format_description) CFRelease(p->format_description);
+ 
+ #if TARGET_OS_IPHONE
+-    [AVAudioSession.sharedInstance setActive:NO
+-        withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+-        error:nil
+-    ];
++    // The host deactivates its own session when it is done with it.
++    if (!host_owns_session(AVAudioSession.sharedInstance)) {
++        [AVAudioSession.sharedInstance setActive:NO
++            withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
++            error:nil
++        ];
++    }
+ #endif
+ 
+     return CONTROL_ERROR;
+@@ -347,10 +357,13 @@ static void uninit(struct ao *ao)
+     [p->observer release];
+ 
+ #if TARGET_OS_IPHONE
+-    [AVAudioSession.sharedInstance setActive:NO
+-        withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+-        error:nil
+-    ];
++    // The host deactivates its own session when it is done with it.
++    if (!host_owns_session(AVAudioSession.sharedInstance)) {
++        [AVAudioSession.sharedInstance setActive:NO
++            withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
++            error:nil
++        ];
++    }
+ #endif
+ }
+ 
+diff --git a/audio/out/ao_host_session.h b/audio/out/ao_host_session.h
+new file mode 100644
+index 0000000..7967af0
+--- /dev/null
++++ b/audio/out/ao_host_session.h
+@@ -0,0 +1,32 @@
++/*
++ * This file is part of mpv.
++ *
++ * mpv is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * mpv is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++#include <stdbool.h>
++
++#import <AVFoundation/AVFoundation.h>
++
++// True when the session is in playback with something these outputs never set themselves: the host
++// configured it, and setting the category again would reset its route sharing policy and its mode.
++// Read it each time, never keep it: the host changes the session while the output is open.
++static inline bool host_owns_session(AVAudioSession *s)
++{
++    return [s.category isEqualToString:AVAudioSessionCategoryPlayback] &&
++           (s.routeSharingPolicy != AVAudioSessionRouteSharingPolicyDefault ||
++            ![s.mode isEqualToString:AVAudioSessionModeMoviePlayback]);
++}

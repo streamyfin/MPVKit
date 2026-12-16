@@ -2,15 +2,22 @@ name: CI
 
 on:
   push:
+    branches:
+      - develop
     tags:
       - '*'
   workflow_dispatch:
+  workflow_run:
+    workflows: ["Build and Release"]
+    types:
+      - completed
 
 jobs:
   build:
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     permissions:
       contents: write
-    runs-on: macos-26
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -42,6 +49,34 @@ jobs:
 
           xcodebuild -project Demo/Demo-iOS/Demo-iOS.xcodeproj \
             -scheme Demo-iOS \
+            -configuration Release \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Build tvOS
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project Demo/Demo-tvOS/Demo-tvOS.xcodeproj \
+            -scheme Demo-tvOS
+
+          xcodebuild -project Demo/Demo-tvOS/Demo-tvOS.xcodeproj \
+            -scheme Demo-tvOS \
+            -configuration Release \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Build visionOS
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project Demo/Demo-visionOS/Demo-visionOS.xcodeproj \
+            -scheme Demo-visionOS
+
+          xcodebuild -project Demo/Demo-visionOS/Demo-visionOS.xcodeproj \
+            -scheme Demo-visionOS \
             -configuration Release \
             CODE_SIGN_IDENTITY="-" \
             CODE_SIGNING_REQUIRED=NO \

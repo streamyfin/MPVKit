@@ -1,155 +1,54 @@
-# MPVKit (AVFoundation Fork)
+# MPVKit for Streamyfin
 
-[![mpv](https://img.shields.io/badge/mpv-v0.40.0-blue.svg)](https://github.com/mpv-player/mpv)
-[![ffmpeg](https://img.shields.io/badge/ffmpeg-n8.0-blue.svg)](https://github.com/FFmpeg/FFmpeg)
-[![license](https://img.shields.io/badge/license-GPL--3.0-red.svg)](LICENSE)
+[![mpv](https://img.shields.io/badge/mpv-v0.42.0-blue.svg)](https://github.com/mpv-player/mpv)
+[![ffmpeg](https://img.shields.io/badge/ffmpeg-n9.1-blue.svg)](https://github.com/FFmpeg/FFmpeg)
+[![license](https://img.shields.io/badge/license-LGPL--3.0--or--later-blue.svg)](LICENSE)
 
-This is a fork of [MPVKit](https://github.com/mpvkit/MPVKit) with **AVFoundation video output (`vo_avfoundation`)** support for iOS.
+[mpv](https://mpv.io) and FFmpeg for iOS and tvOS, as one static `MPVKit.xcframework`. It is the
+player inside [Streamyfin](https://github.com/streamyfin/streamyfin) on iPhone, iPad and Apple TV.
 
-## Acknowledgments
+This is a fork of [mpvkit/MPVKit](https://github.com/mpvkit/MPVKit) that follows its releases and
+adds:
 
-Special thanks to the [MPVKit](https://github.com/mpvkit/MPVKit) team for creating and maintaining the original project that makes it possible to use `libmpv` on Apple platforms. This fork builds upon their excellent work.
+- an AVFoundation video output (`vo=avfoundation`), drawing into an `AVSampleBufferDisplayLayer`:
+  Picture in Picture, VideoToolbox decoding, subtitles composited into the picture, HDR and Dolby
+  Vision;
+- audio outputs that leave an audio session the app configured as it is, and fall back to stereo
+  on routes whose channel layout mpv cannot use;
+- HLS that reuses its connections without libcurl;
+- one combined framework, built without GPL or nonfree parts, checked on the iPhone and Apple TV
+  simulators before every release.
 
-Original project forked from [kingslay/FFmpegKit](https://github.com/kingslay/FFmpegKit).
-
-## What's Different in This Fork?
-
-This fork includes the **`vo_avfoundation`** video output driver, which:
-
-- Renders video directly to `AVSampleBufferDisplayLayer`
-- Enables **Picture-in-Picture (PiP)** support on iOS
-- Uses hardware-accelerated VideoToolbox decoding
-- Supports composite OSD for subtitle rendering in PiP
-
-## ⭐ Support This Project
-
-I'm doing this out of the goodness of my heart! If you find this project useful, please consider:
-
-- ⭐ **Starring** this repository
-- 👤 **Following** me on GitHub ([@Alexk2309](https://github.com/Alexk2309))
-
-Your support helps me continue maintaining and improving this project. Thank you! 🙏
-
-## License
-
-**This fork is licensed under GPL v3.0.**
-
-This build uses the GPL-licensed components including samba protocol support and other GPL libraries. By using this fork, you agree to the terms of the GPL v3.0 license.
-
-See [LICENSE](LICENSE) for full details.
-
----
+Every difference from upstream, and how to follow upstream and publish, is in
+[STREAMYFIN.md](STREAMYFIN.md).
 
 ## Installation
 
-### Swift Package Manager
-
-Add to your `Package.swift`:
-
-```swift
-dependencies: [
-    .package(url: "https://github.com/Alexk2309/MPVKit.git", from: "0.40.0-av")
-]
-```
-
-Or use Xcode: File → Add Package Dependencies → Enter `https://github.com/Alexk2309/MPVKit.git` → Select version `0.40.0-av` or later.
-
-### CocoaPods
-
-Add to your `Podfile`:
+With CocoaPods, from the podspec of a release:
 
 ```ruby
-pod 'MPVKit-GPL', :git => 'https://github.com/Alexk2309/MPVKit.git', :tag => '0.40.0-av'
+pod 'MPVKit', :podspec => 'https://raw.githubusercontent.com/streamyfin/MPVKit/1.1.1-av1/MPVKit.podspec'
 ```
 
-Then run:
-
-```bash
-pod install
-```
-
-### Usage
+iOS and tvOS 15.0 or later, devices and simulators. Then:
 
 ```swift
-import Libmpv
+import MPVKit
 ```
 
-## How to Build
+`Package.swift` is upstream's and serves upstream's binaries, not this build.
 
-```bash
-make build
-# specified platforms (ios,tvos,tvsimulator,isimulator)
-make build platform=ios,tvos
-# build GPL version
-make build enable-gpl
-# clean all build temp files and cache
-make clean
-# see help
-make help
-```
+## Licence
 
-## Make Demo App Using the Local Build Version
+The framework is distributed under the GNU Lesser General Public License version 3 or later, in
+[LICENSE](LICENSE). Each library inside keeps its own licence: [THIRD_PARTY.md](THIRD_PARTY.md)
+lists them with their versions and sources, and their texts are in [licenses/](licenses). Both ship
+next to the framework in every release zip.
 
-If you want the demo app to use the local build version, you need to modify `Package.swift` to reference the local build xcframework file.
+## Thanks
 
-<details>
-<summary>Click here for more information.</summary>
-  
-```
-.binaryTarget(
-    name: "Libmpv-GPL",
-    path: "dist/release/Libmpv.xcframework.zip"
-),
-.binaryTarget(
-    name: "Libavcodec-GPL",
-    path: "dist/release/Libavcodec.xcframework.zip"
-),
-.binaryTarget(
-    name: "Libavdevice-GPL",
-    path: "dist/release/Libavdevice.xcframework.zip"
-),
-.binaryTarget(
-    name: "Libavformat-GPL",
-    path: "dist/release/Libavformat.xcframework.zip"
-),
-.binaryTarget(
-    name: "Libavfilter-GPL",
-    path: "dist/release/Libavfilter.xcframework.zip"
-),
-.binaryTarget(
-    name: "Libavutil-GPL",
-    path: "dist/release/Libavutil.xcframework.zip"
-),
-.binaryTarget(
-    name: "Libswresample-GPL",
-    path: "dist/release/Libswresample.xcframework.zip"
-),
-.binaryTarget(
-    name: "Libswscale-GPL",
-    path: "dist/release/Libswscale.xcframework.zip"
-),
-```
-
-</details>
-
-## Run Default mpv Player
-
-```bash
-./mpv.sh --input-commands='script-message display-stats-toggle' [url]
-./mpv.sh --list-options
-```
-
-> Use <kbd>Shift</kbd>+<kbd>i</kbd> to show stats overlay
-
-## Related Projects
-
-* [moltenvk-build](https://github.com/mpvkit/moltenvk-build)
-* [libplacebo-build](https://github.com/mpvkit/libplacebo-build)
-* [libdovi-build](https://github.com/mpvkit/libdovi-build)
-* [libshaderc-build](https://github.com/mpvkit/libshaderc-build)
-* [libluajit-build](https://github.com/mpvkit/libluajit-build)
-* [libass-build](https://github.com/mpvkit/libass-build)
-* [libbluray-build](https://github.com/mpvkit/libbluray-build)
-* [libsmbclient-build](https://github.com/mpvkit/libsmbclient-build)
-* [gnutls-build](https://github.com/mpvkit/gnutls-build)
-* [openssl-build](https://github.com/mpvkit/openssl-build)
+- [mpvkit](https://github.com/mpvkit/MPVKit) and its maintainers, whose build this fork follows,
+  and [kingslay/FFmpegKit](https://github.com/kingslay/FFmpegKit), where it started.
+- [Alex Kim](https://github.com/Alexk2309), who wrote the AVFoundation video output and started
+  this fork.
+- Everyone who sent a fix or a report, upstream and here.
