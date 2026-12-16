@@ -24,9 +24,10 @@ if [ -z "$VERSION" ]; then
     echo "no version: s.version not found in MPVKit.podspec" >&2
     exit 1
 fi
-# The name becomes a tag and a download address.
-if [[ ! "$TEST_NAME" =~ ^[A-Za-z0-9._-]*$ ]] || [[ "$TEST_NAME" == *..* ]]; then
-    echo "test name '$TEST_NAME' may only hold letters, digits, dots, dashes and underscores" >&2
+# The name becomes a tag, a download address and part of s.version, where CocoaPods only reads
+# parts of letters, digits and dashes joined by single dots.
+if [ -n "$TEST_NAME" ] && [[ ! "$TEST_NAME" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*$ ]]; then
+    echo "test name '$TEST_NAME' must be letters, digits and dashes, in parts joined by single dots" >&2
     exit 1
 fi
 

@@ -65,6 +65,10 @@ expect "dispatch with a test name already published: build only" exists 0 "build
 expect "dispatch on main, no test name: like a push" 404 0 "publish 1.1.1-av1" -- workflow_dispatch refs/heads/main 1.1.1-av1
 expect "test name with a space: refused" 404 1 "" -- workflow_dispatch refs/heads/other 1.1.1-av1 "test 1"
 expect "test name with a slash: refused" 404 1 "" -- workflow_dispatch refs/heads/other 1.1.1-av1 "../x"
+# The name ends up in s.version, and CocoaPods refuses "1.1.1-av1-test_1" or "1.1.1-av1-test1.".
+expect "test name with an underscore: refused" 404 1 "" -- workflow_dispatch refs/heads/other 1.1.1-av1 test_1
+expect "test name ending with a dot: refused" 404 1 "" -- workflow_dispatch refs/heads/other 1.1.1-av1 test1.
+expect "test name with dotted parts: publish the test" 404 0 "publish 1.1.1-av1-rc.1" -- workflow_dispatch refs/heads/other 1.1.1-av1 rc.1
 expect "unknown event: cannot tell" 404 1 "" -- schedule refs/heads/main 1.1.1-av1
 
 [ "$FAILURES" -eq 0 ]
