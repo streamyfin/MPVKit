@@ -1,23 +1,21 @@
 Pod::Spec.new do |s|
   s.name             = 'MPVKit'
-  s.version          = '0.41.0-av5'
-  s.summary          = 'MPVKit with AVFoundation video and audio output for iOS/tvOS'
+  s.version          = '1.1.1-av1'
+  s.summary          = 'mpv and FFmpeg for iOS and tvOS, with an AVFoundation video output'
   s.description      = <<-DESC
-    MPVKit fork with AVFoundation video output (vo_avfoundation) support.
-    Features Picture-in-Picture, hardware-accelerated VideoToolbox decoding,
-    composite OSD for subtitles, and HDR/Dolby Vision support.
-    Also builds the avfoundation audio output (AVSampleBufferAudioRenderer)
-    for iOS/tvOS, though audiounit is the only AO fit for real tvOS hardware.
-    audiounit no longer fails outright when the audio unit refuses the
-    channel-layout query (tvOS Dolby MAT / "Continuous Audio Connection"
-    routes) - it falls back to stereo - and clamps hardware layouts whose
-    labels mpv cannot map instead of going silent.
+    mpvkit 1.1.1 (mpv 0.42.0, FFmpeg 9.1) as one static MPVKit.xcframework for
+    iOS and tvOS, built without GPL or nonfree parts (LGPL v3 or later).
+    Adds the vo_avfoundation video output (Picture in Picture, VideoToolbox,
+    composited subtitles, HDR and Dolby Vision), keeps the audio session the
+    app configured, falls back to stereo on channel layouts mpv cannot use,
+    and reuses HLS connections. Third-party notices are in THIRD_PARTY.md.
   DESC
 
   s.homepage         = 'https://github.com/streamyfin/MPVKit'
-  s.license          = { :type => 'GPL-3.0', :text => 'GPL-3.0. See https://www.gnu.org/licenses/gpl-3.0.html' }
+  s.license          = { :type => 'LGPL-3.0-or-later', :file => 'LICENSE' }
   s.author           = { 'streamyfin' => 'https://github.com/streamyfin' }
-  s.source           = { :http => 'https://github.com/streamyfin/MPVKit/releases/download/0.41.0-av5/MPVKit.xcframework.zip' }
+  # Follows s.version, the version the release workflow publishes.
+  s.source           = { :http => "https://github.com/streamyfin/MPVKit/releases/download/#{s.version}/MPVKit.xcframework.zip" }
 
   s.ios.deployment_target  = '15.0'
   s.tvos.deployment_target = '15.0'
@@ -25,7 +23,7 @@ Pod::Spec.new do |s|
   s.static_framework = true
   s.requires_arc = true
 
-  # Zip extracts to MPVKit.xcframework at the root
+  # The zip holds MPVKit.xcframework, LICENSE, THIRD_PARTY.md and licenses/ at its root.
   s.vendored_frameworks = 'MPVKit.xcframework'
 
   # System frameworks
