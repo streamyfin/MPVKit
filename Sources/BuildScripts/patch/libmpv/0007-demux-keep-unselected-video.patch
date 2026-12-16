@@ -1,0 +1,189 @@
+diff --git a/demux/demux.c b/demux/demux.c
+index d1accba..a7c23ad 100644
+--- a/demux/demux.c
++++ b/demux/demux.c
+@@ -101,6 +101,7 @@ const struct m_sub_options demux_conf = {
+         {"demuxer-max-back-bytes", OPT_BYTE_SIZE(max_bytes_bw),
+             M_RANGE(0, M_MAX_MEM_BYTES)},
+         {"demuxer-donate-buffer", OPT_BOOL(donate_fw)},
++        {"demuxer-keep-unselected-video", OPT_BOOL(keep_unselected_video)},
+         {"force-seekable", OPT_BOOL(force_seekable)},
+         {"cache-secs", OPT_DOUBLE(min_secs_cache), M_RANGE(0, DBL_MAX)},
+         {"access-references", OPT_BOOL(access_references)},
+@@ -199,6 +200,7 @@ struct demux_internal {
+     size_t max_bytes;
+     size_t max_bytes_bw;
+     bool seekable_cache;
++    bool keep_unselected_video; // only with a seekable cache and back buffer
+     bool using_network_cache_opts;
+     char *record_filename;
+ 
+@@ -460,6 +462,15 @@ static uint64_t get_forward_buffered_bytes(struct demux_stream *ds)
+     return ds->queue->tail_cum_pos - ds->reader_head->cum_pos;
+ }
+ 
++// A deselected video stream whose packets are still demuxed and cached, with
++// no reader: every packet counts as back buffer and is pruned as such.
++static bool ds_kept(struct demux_stream *ds)
++{
++    return !ds->selected && ds->in->keep_unselected_video &&
++           !ds->in->back_demuxing && ds->type == STREAM_VIDEO &&
++           !ds->sh->attached_picture;
++}
++
+ #if 0
+ // very expensive check for redundant cached queue state
+ static void check_queue_consistency(struct demux_internal *in)
+@@ -906,7 +917,7 @@ static void update_stream_selection_state(struct demux_internal *in,
+     for (int n = 0; n < in->num_ranges; n++) {
+         struct demux_cached_range *range = in->ranges[n];
+ 
+-        if (!ds->selected)
++        if (!ds->selected && !ds_kept(ds))
+             clear_queue(range->streams[ds->index]);
+ 
+         update_seek_ranges(range);
+@@ -1729,7 +1740,7 @@ static void attempt_range_joining(struct demux_internal *in)
+         }
+ 
+         // For enabled non-sparse streams, always require an overlap packet.
+-        if (ds->eager && !join_point_found) {
++        if ((ds->eager || ds_kept(ds)) && !join_point_found) {
+             MP_WARN(in, "stream %d: no join point found\n", n);
+             goto failed;
+         }
+@@ -1792,7 +1803,7 @@ static void attempt_range_joining(struct demux_internal *in)
+         free_index(q2);
+ 
+         // For moving demuxer position.
+-        ds->refreshing = ds->selected;
++        ds->refreshing = ds->selected || ds_kept(ds);
+     }
+ 
+     for (int n = 0; n < next->num_metadata; n++) {
+@@ -2014,7 +2025,8 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
+ 
+     struct demux_queue *queue = ds->queue;
+ 
+-    bool drop = !ds->selected || in->seeking || ds->sh->attached_picture;
++    bool drop = !(ds->selected || ds_kept(ds)) || in->seeking ||
++                ds->sh->attached_picture;
+ 
+     if (!drop) {
+         // If libavformat splits packets, some packets will have pos unset, so
+@@ -2065,7 +2077,9 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
+ 
+     // (keep in mind that even if the reader went out of data, the queue is not
+     // necessarily empty due to the backbuffer)
+-    if (!ds->reader_head && (!ds->skip_to_keyframe || dp->keyframe)) {
++    if (ds->selected && !ds->reader_head &&
++        (!ds->skip_to_keyframe || dp->keyframe))
++    {
+         ds->reader_head = dp;
+         ds->skip_to_keyframe = false;
+     }
+@@ -2484,6 +2498,8 @@ static void update_opts(struct demuxer *demuxer)
+         in->max_bytes_bw = 0;
+         in->using_network_cache_opts = false;
+     }
++    in->keep_unselected_video = opts->keep_unselected_video &&
++                                in->seekable_cache && in->max_bytes_bw > 0;
+ 
+     if (in->seekable_cache && opts->disk_cache && !in->cache) {
+         in->cache = demux_cache_create(in->global, in->log);
+@@ -3742,7 +3758,9 @@ static void execute_cache_seek(struct demux_internal *in,
+         struct demux_stream *ds = in->streams[n]->ds;
+         struct demux_queue *queue = range->streams[n];
+ 
+-        struct demux_packet *target = find_seek_target(queue, pts, flags);
++        struct demux_packet *target = NULL;
++        if (ds->selected)
++            target = find_seek_target(queue, pts, flags);
+         ds->reader_head = target;
+         ds->skip_to_keyframe = !target;
+         if (ds->reader_head)
+@@ -3774,7 +3792,7 @@ static void execute_cache_seek(struct demux_internal *in,
+         for (int n = 0; n < in->num_streams; n++) {
+             struct demux_stream *ds = in->streams[n]->ds;
+ 
+-            ds->refreshing = ds->selected;
++            ds->refreshing = ds->selected || ds_kept(ds);
+         }
+ 
+         MP_VERBOSE(in, "resuming demuxer to end of cached range\n");
+@@ -4013,6 +4031,32 @@ static void refresh_track(struct demux_internal *in, struct sh_stream *stream,
+     }
+ }
+ 
++// Called locked, on a stream that was kept while deselected and is selected
++// again. Read from the keyframe at or before ref_pts (else the first later
++// one) out of the kept packets: no seek, the other streams are not touched,
++// and the player decodes and drops up to its current position. With no
++// keyframe kept (a GOP larger than the cache), take the next one demuxed.
++// With nothing kept (the first selection), the usual refresh applies.
++static bool resume_kept_stream(struct demux_internal *in,
++                               struct demux_stream *ds, double ref_pts)
++{
++    if (ref_pts == MP_NOPTS_VALUE || !ds->queue->head)
++        return false;
++    ref_pts = MP_ADD_PTS(ref_pts, -in->ts_offset);
++    struct demux_packet *target = find_seek_target(ds->queue, ref_pts, 0);
++    ds->reader_head = target;
++    ds->skip_to_keyframe = !target;
++    if (target) {
++        ds->base_ts = MP_PTS_OR_DEF(target->pts, target->dts);
++        MP_VERBOSE(in, "resume kept track %d at %f for %f\n", ds->index,
++                   ds->base_ts, ref_pts);
++    } else {
++        MP_VERBOSE(in, "resume kept track %d at the next keyframe for %f\n",
++                   ds->index, ref_pts);
++    }
++    return true;
++}
++
+ // Set whether the given stream should return packets.
+ // ref_pts is used only if the stream is enabled. Then it serves as approximate
+ // start pts for this stream (in the worst case it is ignored).
+@@ -4025,10 +4069,11 @@ void demuxer_select_track(struct demuxer *demuxer, struct sh_stream *stream,
+     // don't flush buffers if stream is already selected / unselected
+     if (ds->selected != selected) {
+         MP_VERBOSE(in, "%sselect track %d\n", selected ? "" : "de", stream->index);
++        bool kept = selected && ds_kept(ds);
+         ds->selected = selected;
+         update_stream_selection_state(in, ds);
+         in->tracks_switched = true;
+-        if (ds->selected)
++        if (ds->selected && !(kept && resume_kept_stream(in, ds, ref_pts)))
+             refresh_track(in, stream, ref_pts);
+         if (in->threading) {
+             mp_cond_signal(&in->wakeup);
+@@ -4056,15 +4101,14 @@ void demuxer_refresh_track(struct demuxer *demuxer, struct sh_stream *stream,
+ 
+ // This is for demuxer implementations only. demuxer_select_track() sets the
+ // logical state, while this function returns the actual state (in case the
+-// demuxer attempts to cache even unselected packets for track switching - this
+-// will potentially be done in the future).
++// demuxer caches unselected packets for track switching, see ds_kept()).
+ bool demux_stream_is_selected(struct sh_stream *stream)
+ {
+     if (!stream)
+         return false;
+     bool r = false;
+     mp_mutex_lock(&stream->ds->in->lock);
+-    r = stream->ds->selected;
++    r = stream->ds->selected || ds_kept(stream->ds);
+     mp_mutex_unlock(&stream->ds->in->lock);
+     return r;
+ }
+diff --git a/demux/demux.h b/demux/demux.h
+index 6f2f38c..42b2007 100644
+--- a/demux/demux.h
++++ b/demux/demux.h
+@@ -69,6 +69,7 @@ struct demux_opts {
+     int64_t max_bytes;
+     int64_t max_bytes_bw;
+     bool donate_fw;
++    bool keep_unselected_video;
+     double min_secs;
+     double hyst_secs;
+     bool force_seekable;
