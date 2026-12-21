@@ -1,0 +1,105 @@
+diff --git a/audio/out/ao_audiounit.m b/audio/out/ao_audiounit.m
+index 4c2fec2..7b56c1b 100644
+--- a/audio/out/ao_audiounit.m
++++ b/audio/out/ao_audiounit.m
+@@ -112,6 +112,10 @@ static bool init_audiounit(struct ao *ao)
+     AVAudioSessionPortDescription *port = nil;
+     NSInteger maxChannels = instance.maximumOutputNumberOfChannels;
+     NSInteger prefChannels = MIN(maxChannels, ao->channels.num);
++    // What mpv asked for, before a fallback below overwrites ao->channels.
++    struct mp_chmap requested = ao->channels;
++    // Set once ao->channels is a layout we chose, not one read from the unit.
++    bool declare_layout = false;
+ 
+     MP_VERBOSE(ao, "max channels: %ld, requested: %d\n", maxChannels, (int)ao->channels.num);
+ 
+@@ -153,15 +157,24 @@ static bool init_audiounit(struct ao *ao)
+         // with an Atmos sink - refuse this query outright even though the
+         // unit initialized fine and will take a plain stereo stream. Failing
+         // the whole AO here leaves mpv with no audio output at all, so treat
+-        // it as "no layout available" instead and fall through to stereo,
+-        // which is what VLC's audiounit_ios does on the same routes. Note
+-        // au_get_ary() may have freed *layout already; never touch it again.
++        // it as "no layout available" instead. Note au_get_ary() may have
++        // freed *layout already; never touch it again.
+         check_ca_st(ao, MSGL_WARN, err,
+-                    "unable to retrieve audio unit channel layout - "
+-                    "falling back to stereo");
++                    "unable to retrieve audio unit channel layout");
+         layout = NULL;
+     }
+ 
++    // A route with no usable hardware layout still takes multichannel PCM:
++    // the session granted the channel count we preferred, and the unit only
++    // has to be told the layout of what it is fed (on its input scope, below).
++    // VLC's audiounit_ios never reads the hardware layout and does exactly
++    // this, which is why it plays 5.1 and 7.1 on the Dolby MAT routes where
++    // this driver was left with stereo.
++    NSInteger grantedChannels = instance.outputNumberOfChannels;
++    bool can_declare = !af_fmt_is_spdif(ao->format) && requested.num > 2 &&
++                       mp_chmap_is_valid(&requested) &&
++                       grantedChannels == requested.num;
++
+     if (layout) {
+         MP_VERBOSE(ao, "AU channel layout tag: %x (%x)\n", layout->mChannelLayoutTag, layout->mChannelBitmap);
+ 
+@@ -177,7 +190,13 @@ static bool init_audiounit(struct ao *ao)
+         MP_VERBOSE(ao, "channel map: %i: %u\n", i, layout->mChannelDescriptions[i].mChannelLabel);
+     }
+ 
+-    if (!layout || af_fmt_is_spdif(ao->format) || instance.outputNumberOfChannels <= 2) {
++    if (!layout && can_declare) {
++        declare_layout = true;
++    } else if (!layout || af_fmt_is_spdif(ao->format) || grantedChannels <= 2) {
++        if (!layout)
++            MP_WARN(ao, "no hardware channel layout and the session gives %ld "
++                    "channels for the %d requested - falling back to stereo\n",
++                    (long)grantedChannels, (int)requested.num);
+         ao->channels = (struct mp_chmap)MP_CHMAP_INIT_STEREO;
+         MP_VERBOSE(ao, "using stereo output\n");
+     } else {
+@@ -208,6 +227,8 @@ static bool init_audiounit(struct ao *ao)
+         if (mappable) {
+             ao->channels = hw;
+             MP_VERBOSE(ao, "using standard channel mapping\n");
++        } else if (can_declare) {
++            declare_layout = true;
+         } else {
+             // Same fallback ca_get_active_chmap() uses on macOS: stereo up
+             // front and silence in the rest, keeping the hardware channel
+@@ -235,6 +256,35 @@ static bool init_audiounit(struct ao *ao)
+     CHECK_CA_ERROR_L(coreaudio_error_audiounit,
+                      "unable to set the input format on the audio unit");
+ 
++    if (declare_layout) {
++        AudioChannelLayout *acl = ca_get_acl(ao, NULL);
++        // ca_get_acl() answers with a bare layout tag when it knows one, and
++        // with channel descriptions otherwise.
++        UInt32 acl_size = sizeof(AudioChannelLayout);
++        if (acl->mChannelLayoutTag == kAudioChannelLayoutTag_UseChannelDescriptions)
++            acl_size += (ao->channels.num - 1) * sizeof(AudioChannelDescription);
++        err = AudioUnitSetProperty(p->audio_unit,
++                                   kAudioUnitProperty_AudioChannelLayout,
++                                   kAudioUnitScope_Input, 0, acl, acl_size);
++        talloc_free(acl);
++        if (err == noErr) {
++            MP_INFO(ao, "no usable hardware channel layout - declared %s to "
++                    "the audio unit\n", mp_chmap_to_str(&ao->channels));
++        } else {
++            check_ca_st(ao, MSGL_WARN, err,
++                        "unable to declare the channel layout - "
++                        "falling back to stereo");
++            ao->channels = (struct mp_chmap)MP_CHMAP_INIT_STEREO;
++            ca_fill_asbd(ao, &asbd);
++            err = AudioUnitSetProperty(p->audio_unit,
++                                       kAudioUnitProperty_StreamFormat,
++                                       kAudioUnitScope_Input, 0, &asbd,
++                                       sizeof(AudioStreamBasicDescription));
++            CHECK_CA_ERROR_L(coreaudio_error_audiounit,
++                             "unable to set the input format on the audio unit");
++        }
++    }
++
+     AURenderCallbackStruct render_cb = (AURenderCallbackStruct) {
+         .inputProc       = render_cb_lpcm,
+         .inputProcRefCon = ao,
