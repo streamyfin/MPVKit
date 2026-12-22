@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gauvain <contact@uruk.dev>
+Date: Wed, 16 Dec 2026 07:14:06 +0100
+Subject: [PATCH] demux_lavf: let libavformat open HLS manifests when built
+ without libcurl
+
+Since 13a4bfbc1, mpv reads the HLS manifest through its own stream. With
+FFmpeg 17bc88e67f (in n9.0.2 and n9.1), hls.c then turns http_persistent
+and http_multiple off ("Disabling http_persistent due to custom io_open"),
+so every segment opens a new connection. With libcurl, mpv makes up for
+it with its own connection pool. Without it, a 40 segment playlist opens
+41 connections where 0.41 opened 4.
+
+Without libcurl, leave nested network formats to libavformat, as before
+13a4bfbc1, so it keeps its connections.
+
+Only for an http or https network stream: a local path, memory:// or a
+stream_cb protocol still reads its manifest through mpv. Headers, cookies
+and TLS options still reach libavformat through the network options set
+for nested formats.
+---
+ demux/demux_lavf.c | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/demux/demux_lavf.c b/demux/demux_lavf.c
+index 1b9b087..7af9855 100644
+--- a/demux/demux_lavf.c
++++ b/demux/demux_lavf.c
+@@ -46,6 +46,7 @@
+ #include "common/tags.h"
+ #include "common/av_common.h"
+ #include "misc/bstr.h"
++#include "misc/path_utils.h"
+ #include "misc/charset_conv.h"
+ #include "misc/thread_tools.h"
+ 
+@@ -1517,7 +1518,17 @@ static int demux_open_lavf(demuxer_t *demuxer, enum demux_check check)
+         demuxer->seekable = true;
+     }
+ 
+-    if (!(priv->avif_flags & AVFMT_NOFILE)) {
++    // Without our libcurl backend, libavformat only reuses its HTTP connections
++    // when it opened the manifest itself: hls.c turns http_persistent and
++    // http_multiple off for a manifest that is read through the stream. Only
++    // for plain http(s), so a URL that means something else to mpv (a local
++    // path, memory://, a stream_cb protocol) is still read through mpv.
++    bstr proto = mp_split_proto(bstr0(priv->filename), NULL);
++    bool lavf_opens_manifest = !HAVE_LIBCURL && priv->format_hack.nested_network &&
++                               priv->stream->is_network &&
++                               (!bstrcasecmp0(proto, "http") || !bstrcasecmp0(proto, "https"));
++
++    if (!(priv->avif_flags & AVFMT_NOFILE) && !lavf_opens_manifest) {
+         void *buffer = av_malloc(lavfdopts->buffersize);
+         if (!buffer)
+             goto fail;

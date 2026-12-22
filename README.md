@@ -1,165 +1,54 @@
-# MPVKit (AVFoundation Fork)
+# MPVKit for Streamyfin
 
-[![mpv](https://img.shields.io/badge/mpv-v0.41.0-blue.svg)](https://github.com/mpv-player/mpv)
-[![ffmpeg](https://img.shields.io/badge/ffmpeg-n8.1-blue.svg)](https://github.com/FFmpeg/FFmpeg)
-[![license](https://img.shields.io/badge/license-GPL--3.0-red.svg)](LICENSE)
+[![mpv](https://img.shields.io/badge/mpv-v0.42.0-blue.svg)](https://github.com/mpv-player/mpv)
+[![ffmpeg](https://img.shields.io/badge/ffmpeg-n9.1-blue.svg)](https://github.com/FFmpeg/FFmpeg)
+[![license](https://img.shields.io/badge/license-LGPL--3.0--or--later-blue.svg)](LICENSE)
 
-This is a fork of [MPVKit](https://github.com/mpvkit/MPVKit) with **AVFoundation video output (`vo_avfoundation`)** support for iOS.
+[mpv](https://mpv.io) and FFmpeg for iOS and tvOS, as one static `MPVKit.xcframework`. It is the
+player inside [Streamyfin](https://github.com/streamyfin/streamyfin) on iPhone, iPad and Apple TV.
 
-## Acknowledgments
+This is a fork of [mpvkit/MPVKit](https://github.com/mpvkit/MPVKit) that follows its releases and
+adds:
 
-Special thanks to the [MPVKit](https://github.com/mpvkit/MPVKit) team for creating and maintaining the original project that makes it possible to use `libmpv` on Apple platforms. This fork builds upon their excellent work.
+- an AVFoundation video output (`vo=avfoundation`), drawing into an `AVSampleBufferDisplayLayer`:
+  Picture in Picture, VideoToolbox decoding, subtitles composited into the picture, HDR and Dolby
+  Vision;
+- audio outputs that leave an audio session the app configured as it is, and fall back to stereo
+  on routes whose channel layout mpv cannot use;
+- HLS that reuses its connections without libcurl;
+- one combined framework, built without GPL or nonfree parts, checked on the iPhone and Apple TV
+  simulators before every release.
 
-Original project forked from [kingslay/FFmpegKit](https://github.com/kingslay/FFmpegKit).
-
-## What's Different in This Fork?
-
-This fork includes the **`vo_avfoundation`** video output driver, which:
-
-- Renders video directly to `AVSampleBufferDisplayLayer`
-- Enables **Picture-in-Picture (PiP)** support on iOS
-- Uses hardware-accelerated VideoToolbox decoding
-- Supports composite OSD for subtitle rendering in PiP
-
-## ⭐ Support This Project
-
-I'm doing this out of the goodness of my heart! If you find this project useful, please consider:
-
-- ⭐ **Starring** this repository
-- 👤 **Following** me on GitHub ([@Alexk2309](https://github.com/Alexk2309))
-
-Your support helps me continue maintaining and improving this project. Thank you! 🙏
-
-## License
-
-**This fork is licensed under GPL v3.0.**
-
-This build uses the GPL-licensed components including samba protocol support and other GPL libraries. By using this fork, you agree to the terms of the GPL v3.0 license.
-
-See [LICENSE](LICENSE) for full details.
-
----
+Every difference from upstream, and how to follow upstream and publish, is in
+[STREAMYFIN.md](STREAMYFIN.md).
 
 ## Installation
 
-### Swift Package Manager
+With CocoaPods, from the podspec of a release:
 
-Add to your `Package.swift`:
-
-```swift
-dependencies: [
-    .package(url: "https://github.com/Alexk2309/MPVKit-ios.git", from: "0.41.0-av")
-],
-targets: [
-    .target(
-        name: "YourApp",
-        dependencies: [
-            .product(name: "MPVKit-GPL", package: "MPVKit-ios"),
-        ]
-    ),
-]
+```ruby
+pod 'MPVKit', :podspec => 'https://raw.githubusercontent.com/streamyfin/MPVKit/1.1.1-av1/MPVKit.podspec'
 ```
 
-Or use Xcode: File → Add Package Dependencies → Enter `https://github.com/Alexk2309/MPVKit-ios.git` → Select version `0.41.0-av` or later.
-
-Supported platforms: **iOS 14+**, **tvOS 14+** (device + simulator).
-
-### Usage
+iOS and tvOS 15.0 or later, devices and simulators. Then:
 
 ```swift
 import MPVKit
 ```
 
-## How to Build
+`Package.swift` is upstream's and serves upstream's binaries, not this build.
 
-All builds use the GPL configuration (this fork ships GPL-licensed components like libsmbclient).
+## Licence
 
-```bash
-# Default: build all supported platforms (ios, isimulator, tvos, tvsimulator)
-make gpl platform=ios,tvos,tvsimulator,isimulator
+The framework is distributed under the GNU Lesser General Public License version 3 or later, in
+[LICENSE](LICENSE). Each library inside keeps its own licence: [THIRD_PARTY.md](THIRD_PARTY.md)
+lists them with their versions and sources, and their texts are in [licenses/](licenses). Both ship
+next to the framework in every release zip.
 
-# Or restrict to a subset
-make gpl platform=ios,isimulator
+## Thanks
 
-# Clean all build artifacts and caches
-make clean
-
-# See full help
-make help
-```
-
-The build produces a single combined framework at `dist/MPVKit-combined/MPVKit.xcframework.zip` (used by SPM consumers).
-
-For a faster iteration loop on libmpv source changes only (skips rebuilding FFmpeg/openssl/etc.), use [scripts/rebuild-libmpv.sh](scripts/rebuild-libmpv.sh).
-
-## Releasing a New Version
-
-This fork ships as a single combined `MPVKit.xcframework.zip` consumed via Swift Package Manager. The release flow is:
-
-```bash
-# 1. Clean GPL build for all supported platforms
-#    (produces dist/MPVKit-combined/MPVKit.xcframework.zip)
-make gpl platform=ios,tvos,tvsimulator,isimulator
-
-# 2. Get the SPM checksum for the produced zip
-swift package compute-checksum dist/MPVKit-combined/MPVKit.xcframework.zip
-```
-
-Paste both the new tag URL and the checksum into the `MPVKit` `binaryTarget` in [Package.swift](Package.swift):
-
-```swift
-.binaryTarget(
-    name: "MPVKit",
-    url: "https://github.com/Alexk2309/MPVKit-ios/releases/download/<TAG>/MPVKit.xcframework.zip",
-    checksum: "<CHECKSUM_FROM_STEP_2>"
-),
-```
-
-Then commit, tag, push, create the GitHub release, and upload the zip:
-
-```bash
-# 3. Commit the Package.swift update and create the tag
-git add Package.swift
-git commit -m "Release <TAG>"
-git tag <TAG>
-git push origin main
-git push origin <TAG>
-
-# 4. Create the GitHub release (one-time per tag)
-gh release create <TAG> \
-    --repo Alexk2309/MPVKit-ios \
-    --prerelease \
-    --title <TAG> \
-    --notes "Release notes here"
-
-# 5. Upload the framework zip
-./scripts/upload-framework.sh <TAG>
-```
-
-Once uploaded, downstream consumers can `swift package update` (or have Xcode resolve packages) to pull the new version.
-
-## Use the Local Build in the Demo Apps
-
-After `make gpl`, the combined `MPVKit.xcframework` is available at `dist/MPVKit-combined/xcframework/MPVKit.xcframework`. To make the demo apps (or your own project) consume the local build instead of downloading the released zip, swap the remote `binaryTarget` in [Package.swift](Package.swift) for a local path:
-
-```swift
-.binaryTarget(
-    name: "MPVKit",
-    path: "dist/MPVKit-combined/xcframework/MPVKit.xcframework"
-),
-```
-
-Then reset Swift Package caches in Xcode (File → Packages → Reset Package Caches) so it picks up the local artifact.
-
-## Related Projects
-
-* [moltenvk-build](https://github.com/mpvkit/moltenvk-build)
-* [libplacebo-build](https://github.com/mpvkit/libplacebo-build)
-* [libdovi-build](https://github.com/mpvkit/libdovi-build)
-* [libshaderc-build](https://github.com/mpvkit/libshaderc-build)
-* [libluajit-build](https://github.com/mpvkit/libluajit-build)
-* [libass-build](https://github.com/mpvkit/libass-build)
-* [libbluray-build](https://github.com/mpvkit/libbluray-build)
-* [libsmbclient-build](https://github.com/mpvkit/libsmbclient-build)
-* [gnutls-build](https://github.com/mpvkit/gnutls-build)
-* [openssl-build](https://github.com/mpvkit/openssl-build)
+- [mpvkit](https://github.com/mpvkit/MPVKit) and its maintainers, whose build this fork follows,
+  and [kingslay/FFmpegKit](https://github.com/kingslay/FFmpegKit), where it started.
+- [Alex Kim](https://github.com/Alexk2309), who wrote the AVFoundation video output and started
+  this fork.
+- Everyone who sent a fix or a report, upstream and here.

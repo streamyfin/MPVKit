@@ -1,0 +1,5 @@
+# License texts and test media need no review, and they count toward the files-per-review limit.
+reviews:
+  path_filters:
+    - "!licenses/**"
+    - "!Checks/media/**"
