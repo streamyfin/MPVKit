@@ -11,7 +11,7 @@ jobs:
   build:
     permissions:
       contents: write
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
@@ -62,11 +62,6 @@ jobs:
           python -m pip install meson==1.4.2
           brew install ninja
           brew install rename
-
-      - name: Setup Xcode to support visionOS
-        run: |
-          sudo xcode-select -s /Applications/Xcode_15.4.app/Contents/Developer
-          xcodebuild -showsdks
 
       - name: Build GPL version
         run: |
@@ -154,7 +149,7 @@ jobs:
       - name: Upload binary to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: ${{ contains(env.RELEASE_VERSION, '-') && env.RELEASE_VERSION || env.BUILD_VERSION }}
+          name: ${{ env.RELEASE_VERSION }} - mpv ${{ env.BUILD_VERSION }}
           tag_name: ${{ env.RELEASE_VERSION }}
           files: |
             ./dist/release/*.txt
