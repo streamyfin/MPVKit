@@ -1,12 +1,15 @@
 #!/bin/bash
 set -e
 
-# Create a single MPVKit.xcframework with all internal symbols hidden
-# Only mpv_* symbols will be public
+# Fuses the built libraries into a single MPVKit.xcframework, and zips it with LICENSE,
+# THIRD_PARTY.md and licenses/ next to it.
 
 # Resolve project root (this script lives at <root>/Sources/BuildScripts/)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+
+# Same minimum as the podspec and upstream's platforms.
+MIN_OS=15.0
 
 RELEASE_DIR="$PROJECT_ROOT/dist/release"
 WORK_DIR="$PROJECT_ROOT/dist/MPVKit-combined"
@@ -14,7 +17,6 @@ XCF_DIR="$WORK_DIR/xcframework"
 
 echo "=============================================="
 echo "  Creating MPVKit Combined Framework"
-echo "  (All internal symbols hidden)"
 echo "=============================================="
 echo ""
 
@@ -30,25 +32,6 @@ get_arches() {
         isimulator) echo "arm64 x86_64" ;;
         tvos) echo "arm64 arm64e" ;;
         tvsimulator) echo "arm64 x86_64" ;;
-    esac
-}
-
-# Get platform info for ld command
-get_platform_info() {
-    local platform="$1"
-    case "$platform" in
-        ios)
-            echo "ios 13.0 17.0"
-            ;;
-        isimulator)
-            echo "ios-simulator 13.0 17.0"
-            ;;
-        tvos)
-            echo "tvos 13.0 17.0"
-            ;;
-        tvsimulator)
-            echo "tvos-simulator 13.0 17.0"
-            ;;
     esac
 }
 
@@ -94,11 +77,12 @@ for platform in ios isimulator tvos tvsimulator; do
         # All library directories in dist (not release, which only has FFmpeg/mpv)
         DIST_DIR="$PROJECT_ROOT/dist"
         
-        # List of all dependency libraries to include
+        # Every library linked into the framework. Each one needs a row in THIRD_PARTY.md
+        # (Checks/third-party.test.sh). Not here: openssl (FFmpeg uses GnuTLS), libsmbclient
+        # (only linked into a GPL build) and libluajit (mpv has no Lua on iOS and tvOS).
         LIB_DIRS=(
             "FFmpeg"
             "libmpv"
-            "openssl"
             "gnutls"
             "gmp"
             "nettle"
@@ -113,11 +97,9 @@ for platform in ios isimulator tvos tvsimulator; do
             "libplacebo"
             "libdav1d"
             "libdovi"
-            "libsmbclient"
             "libuavs3d"
             "libuchardet"
             "libbluray"
-            "libluajit"
         )
         
         # Libraries to exclude (have dependencies we don't include)
@@ -294,7 +276,7 @@ MODULEMAP
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>MinimumOSVersion</key>
-    <string>12.0</string>
+    <string>$MIN_OS</string>
 </dict>
 </plist>
 PLIST
@@ -384,48 +366,18 @@ cp -R "$WORK_DIR/tvsimulator/MPVKit.framework" "$XCF_PATH/tvos-arm64_x86_64-simu
 
 echo "  ✓ Created MPVKit.xcframework"
 
-echo ""
-echo "  ✓ Created MPVKit.xcframework"
-
 # Step 4: Create zip
 echo ""
 echo "Step 4: Creating distribution zip..."
 ZIP_PATH="$WORK_DIR/MPVKit.xcframework.zip"
+# The licence and the notices travel with the binary, next to the framework.
+cp "$PROJECT_ROOT/LICENSE" "$PROJECT_ROOT/THIRD_PARTY.md" "$XCF_DIR/"
+cp -R "$PROJECT_ROOT/licenses" "$XCF_DIR/licenses"
 cd "$XCF_DIR"
-zip -qry "$ZIP_PATH" "MPVKit.xcframework"
+zip -qry "$ZIP_PATH" "MPVKit.xcframework" LICENSE THIRD_PARTY.md licenses
 echo "  ✓ Created MPVKit.xcframework.zip"
 
-# Step 5: Verify
-echo ""
-echo "=============================================="
-echo "  Verification"
-echo "=============================================="
-
-# Check one of the frameworks
-SAMPLE_FW=$(find "$XCF_PATH" -name "MPVKit" -type f | head -1)
-if [ -n "$SAMPLE_FW" ]; then
-    TOTAL=$(nm -gU "$SAMPLE_FW" 2>/dev/null | grep " [TDS] " | wc -l | tr -d ' ')
-    MPV=$(nm -gU "$SAMPLE_FW" 2>/dev/null | grep " [TDS] _mpv_" | wc -l | tr -d ' ')
-    DAV1D=$(nm -gU "$SAMPLE_FW" 2>/dev/null | grep " [TDS] .*dav1d" | wc -l | tr -d ' ')
-    FFMPEG=$(nm -gU "$SAMPLE_FW" 2>/dev/null | grep " [TDS] _ff_" | wc -l | tr -d ' ')
-    
-    echo "  Total public symbols: $TOTAL"
-    echo "  mpv_* symbols: $MPV"
-    echo "  dav1d symbols (should be 0): $DAV1D"
-    echo "  FFmpeg symbols (should be 0): $FFMPEG"
-    echo ""
-    
-    if [ "$TOTAL" -le 60 ] && [ "$DAV1D" -eq 0 ]; then
-        echo "  ✓ SUCCESS: All internal symbols hidden!"
-        echo "  Only mpv_* public API is exposed."
-        echo "  No duplicate symbol conflicts will occur."
-    else
-        echo "  ⚠ WARNING: Some internal symbols may still be visible."
-        echo "  This might be due to common symbols that cannot be hidden."
-    fi
-fi
-
-# Step 6: Copy to dist/release for Package.swift
+# Step 5: Copy to dist/release for Package.swift
 echo ""
 echo "Step 6: Copying to dist/release..."
 rm -rf "$RELEASE_DIR/MPVKit.xcframework"
