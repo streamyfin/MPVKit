@@ -73,7 +73,7 @@ new file mode 100644
 index 0000000000..8155d7a0e8
 --- /dev/null
 +++ b/video/out/vo_avfoundation.m
-@@ -0,0 +1,1311 @@
+@@ -0,0 +1,1318 @@
 +/*
 + * This file is part of mpv.
 + *
@@ -718,10 +718,17 @@ index 0000000000..8155d7a0e8
 +    p->osd_w = render_w;
 +    p->osd_h = render_h;
 +    
++    // The display layer stretches a composited frame to its display aspect, text
++    // included, so draw the text squeezed by the same ratio. The overlay layer is
++    // never stretched and keeps square pixels.
++    double display_par = 1.0;
++    if (p->composite_osd && vo->params->p_w > 0 && vo->params->p_h > 0)
++        display_par = vo->params->p_h / (double)vo->params->p_w;
++    
 +    struct mp_osd_res osd_res = {
 +        .w = render_w,
 +        .h = render_h,
-+        .display_par = 1.0,
++        .display_par = display_par,
 +    };
 +    
 +    static const bool formats[SUBBITMAP_COUNT] = {
