@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fredrik Burmester <fredrik.burmester@gmail.com>
+Date: Wed, 16 Dec 2026 07:13:02 +0100
+Subject: [PATCH] ao_audiounit: fall back to stereo when the channel layout is
+ unusable
+
+Some tvOS HDMI routes refuse the channel layout query, or report channels
+that map to no speaker. Instead of failing the output or playing silence,
+use stereo up front and keep the hardware channel count.
+---
+ audio/out/ao_audiounit.m | 42 +++++++++++++++++++++++++++++++---------
+ 1 file changed, 33 insertions(+), 9 deletions(-)
+
+diff --git a/audio/out/ao_audiounit.m b/audio/out/ao_audiounit.m
+index afb82d2..8f3bea4 100644
+--- a/audio/out/ao_audiounit.m
++++ b/audio/out/ao_audiounit.m
+@@ -148,22 +148,31 @@ static bool init_audiounit(struct ao *ao)
+ 
+     err = au_get_ary(p->audio_unit, kAudioUnitProperty_AudioChannelLayout, kAudioUnitScope_Output,
+                      0, (void**)&layout, &size);
+-    CHECK_CA_ERROR_L(coreaudio_error_audiounit,
+-                     "unable to retrieve audio unit channel layout");
++    if (err != noErr) {
++        // Some tvOS HDMI routes (Dolby MAT, "Continuous Audio Output" with an
++        // Atmos sink) refuse this query although the unit initialized and
++        // takes a plain stereo stream. Failing here would leave mpv with no
++        // audio output at all, so fall back to stereo, as VLC does on the same
++        // routes. au_get_ary() may have freed the layout already.
++        check_ca_st(ao, MSGL_WARN, err, "unable to retrieve audio unit channel layout, "
++                    "falling back to stereo");
++        layout = NULL;
++    }
+ 
+-    MP_VERBOSE(ao, "AU channel layout tag: %x (%x)\n", layout->mChannelLayoutTag, layout->mChannelBitmap);
++    if (layout) {
++        MP_VERBOSE(ao, "AU channel layout tag: %x (%x)\n", layout->mChannelLayoutTag, layout->mChannelBitmap);
+ 
+-    layout = convert_layout(layout, &size);
+-    if (!layout) {
+-        MP_ERR(ao, "unable to convert channel layout to list format\n");
+-        goto coreaudio_error_audiounit;
++        // convert_layout() frees its input when it fails.
++        layout = convert_layout(layout, &size);
++        if (!layout)
++            MP_WARN(ao, "unable to convert channel layout to list format, falling back to stereo\n");
+     }
+ 
+-    for (UInt32 i = 0; i < layout->mNumberChannelDescriptions; i++) {
++    for (UInt32 i = 0; layout && i < layout->mNumberChannelDescriptions; i++) {
+         MP_VERBOSE(ao, "channel map: %i: %u\n", i, layout->mChannelDescriptions[i].mChannelLabel);
+     }
+ 
+-    if (af_fmt_is_spdif(ao->format) || instance.outputNumberOfChannels <= 2 ||
++    if (!layout || af_fmt_is_spdif(ao->format) || instance.outputNumberOfChannels <= 2 ||
+         layout->mNumberChannelDescriptions > MP_NUM_CHANNELS)
+     {
+         ao->channels = (struct mp_chmap)MP_CHMAP_INIT_STEREO;
+@@ -177,6 +186,21 @@ static bool init_audiounit(struct ao *ao)
+         MP_VERBOSE(ao, "using standard channel mapping\n");
+     }
+ 
++    if (!mp_chmap_is_valid(&ao->channels) || mp_chmap_is_unknown(&ao->channels)) {
++        // No label mapped to a speaker (HDMI routes with Atmos "Continuous
++        // Audio Output" report dozens of such channels), or a layout mpv
++        // cannot use: playback would be silent or fail. Put stereo up front
++        // and keep the hardware channel count, as ca_get_active_chmap() does
++        // on macOS.
++        int num = MPCLAMP((int)instance.outputNumberOfChannels, 2, MP_NUM_CHANNELS);
++        mp_chmap_from_channels(&ao->channels, 2);
++        for (int i = 2; i < num; i++)
++            ao->channels.speaker[i] = MP_SPEAKER_ID_NA;
++        ao->channels.num = num;
++        MP_WARN(ao, "unusable hardware channel layout, using %s\n",
++                mp_chmap_to_str(&ao->channels));
++    }
++
+     ca_fill_asbd(ao, &asbd);
+     size = sizeof(AudioStreamBasicDescription);
+     err = AudioUnitSetProperty(p->audio_unit,
