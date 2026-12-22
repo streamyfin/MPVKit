@@ -1,8 +1,8 @@
 diff --git a/demux/demux.c b/demux/demux.c
-index d1accba..a7c23ad 100644
+index 296993b..59334e2 100644
 --- a/demux/demux.c
 +++ b/demux/demux.c
-@@ -101,6 +101,7 @@ const struct m_sub_options demux_conf = {
+@@ -109,6 +109,7 @@ const struct m_sub_options demux_conf = {
          {"demuxer-max-back-bytes", OPT_BYTE_SIZE(max_bytes_bw),
              M_RANGE(0, M_MAX_MEM_BYTES)},
          {"demuxer-donate-buffer", OPT_BOOL(donate_fw)},
@@ -10,7 +10,7 @@ index d1accba..a7c23ad 100644
          {"force-seekable", OPT_BOOL(force_seekable)},
          {"cache-secs", OPT_DOUBLE(min_secs_cache), M_RANGE(0, DBL_MAX)},
          {"access-references", OPT_BOOL(access_references)},
-@@ -199,6 +200,7 @@ struct demux_internal {
+@@ -214,6 +215,7 @@ struct demux_internal {
      size_t max_bytes;
      size_t max_bytes_bw;
      bool seekable_cache;
@@ -18,7 +18,7 @@ index d1accba..a7c23ad 100644
      bool using_network_cache_opts;
      char *record_filename;
  
-@@ -460,6 +462,15 @@ static uint64_t get_forward_buffered_bytes(struct demux_stream *ds)
+@@ -494,6 +496,15 @@ static uint64_t get_forward_buffered_bytes(struct demux_stream *ds)
      return ds->queue->tail_cum_pos - ds->reader_head->cum_pos;
  }
  
@@ -28,13 +28,13 @@ index d1accba..a7c23ad 100644
 +{
 +    return !ds->selected && ds->in->keep_unselected_video &&
 +           !ds->in->back_demuxing && ds->type == STREAM_VIDEO &&
-+           !ds->sh->attached_picture;
++           !ds->sh->attached_picture && !ds->still_image && !ds->sh->absent;
 +}
 +
  #if 0
  // very expensive check for redundant cached queue state
  static void check_queue_consistency(struct demux_internal *in)
-@@ -906,7 +917,7 @@ static void update_stream_selection_state(struct demux_internal *in,
+@@ -960,7 +971,7 @@ static void update_stream_selection_state(struct demux_internal *in,
      for (int n = 0; n < in->num_ranges; n++) {
          struct demux_cached_range *range = in->ranges[n];
  
@@ -43,7 +43,7 @@ index d1accba..a7c23ad 100644
              clear_queue(range->streams[ds->index]);
  
          update_seek_ranges(range);
-@@ -1729,7 +1740,7 @@ static void attempt_range_joining(struct demux_internal *in)
+@@ -1877,7 +1888,7 @@ static void attempt_range_joining(struct demux_internal *in)
          }
  
          // For enabled non-sparse streams, always require an overlap packet.
@@ -52,7 +52,7 @@ index d1accba..a7c23ad 100644
              MP_WARN(in, "stream %d: no join point found\n", n);
              goto failed;
          }
-@@ -1792,7 +1803,7 @@ static void attempt_range_joining(struct demux_internal *in)
+@@ -1940,7 +1951,7 @@ static void attempt_range_joining(struct demux_internal *in)
          free_index(q2);
  
          // For moving demuxer position.
@@ -61,7 +61,7 @@ index d1accba..a7c23ad 100644
      }
  
      for (int n = 0; n < next->num_metadata; n++) {
-@@ -2014,7 +2025,8 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
+@@ -2175,7 +2186,8 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
  
      struct demux_queue *queue = ds->queue;
  
@@ -71,7 +71,7 @@ index d1accba..a7c23ad 100644
  
      if (!drop) {
          // If libavformat splits packets, some packets will have pos unset, so
-@@ -2065,7 +2077,9 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
+@@ -2226,7 +2238,9 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
  
      // (keep in mind that even if the reader went out of data, the queue is not
      // necessarily empty due to the backbuffer)
@@ -82,7 +82,7 @@ index d1accba..a7c23ad 100644
          ds->reader_head = dp;
          ds->skip_to_keyframe = false;
      }
-@@ -2484,6 +2498,8 @@ static void update_opts(struct demuxer *demuxer)
+@@ -2671,6 +2685,8 @@ static void update_opts(struct demuxer *demuxer)
          in->max_bytes_bw = 0;
          in->using_network_cache_opts = false;
      }
@@ -91,7 +91,7 @@ index d1accba..a7c23ad 100644
  
      if (in->seekable_cache && opts->disk_cache && !in->cache) {
          in->cache = demux_cache_create(in->global, in->log);
-@@ -3742,7 +3758,9 @@ static void execute_cache_seek(struct demux_internal *in,
+@@ -4013,7 +4029,9 @@ static void execute_cache_seek(struct demux_internal *in,
          struct demux_stream *ds = in->streams[n]->ds;
          struct demux_queue *queue = range->streams[n];
  
@@ -102,7 +102,7 @@ index d1accba..a7c23ad 100644
          ds->reader_head = target;
          ds->skip_to_keyframe = !target;
          if (ds->reader_head)
-@@ -3774,7 +3792,7 @@ static void execute_cache_seek(struct demux_internal *in,
+@@ -4045,7 +4063,7 @@ static void execute_cache_seek(struct demux_internal *in,
          for (int n = 0; n < in->num_streams; n++) {
              struct demux_stream *ds = in->streams[n]->ds;
  
@@ -111,7 +111,7 @@ index d1accba..a7c23ad 100644
          }
  
          MP_VERBOSE(in, "resuming demuxer to end of cached range\n");
-@@ -4013,6 +4031,32 @@ static void refresh_track(struct demux_internal *in, struct sh_stream *stream,
+@@ -4284,6 +4302,32 @@ static void refresh_track(struct demux_internal *in, struct sh_stream *stream,
      }
  }
  
@@ -141,23 +141,23 @@ index d1accba..a7c23ad 100644
 +    return true;
 +}
 +
- // Set whether the given stream should return packets.
- // ref_pts is used only if the stream is enabled. Then it serves as approximate
- // start pts for this stream (in the worst case it is ignored).
-@@ -4025,10 +4069,11 @@ void demuxer_select_track(struct demuxer *demuxer, struct sh_stream *stream,
-     // don't flush buffers if stream is already selected / unselected
-     if (ds->selected != selected) {
-         MP_VERBOSE(in, "%sselect track %d\n", selected ? "" : "de", stream->index);
-+        bool kept = selected && ds_kept(ds);
-         ds->selected = selected;
-         update_stream_selection_state(in, ds);
-         in->tracks_switched = true;
--        if (ds->selected)
-+        if (ds->selected && !(kept && resume_kept_stream(in, ds, ref_pts)))
-             refresh_track(in, stream, ref_pts);
-         if (in->threading) {
-             mp_cond_signal(&in->wakeup);
-@@ -4056,15 +4101,14 @@ void demuxer_refresh_track(struct demuxer *demuxer, struct sh_stream *stream,
+ static bool select_track(struct demux_internal *in,
+                          struct sh_stream *stream,
+                          double ref_pts, bool selected)
+@@ -4292,10 +4336,11 @@ static bool select_track(struct demux_internal *in,
+     if (ds->selected == selected)
+         return false;
+     MP_VERBOSE(in, "%sselect track %d\n", selected ? "" : "de", stream->index);
++    bool kept = selected && ds_kept(ds);
+     ds->selected = selected;
+     update_stream_selection_state(in, ds);
+     in->tracks_switched = true;
+-    if (ds->selected)
++    if (ds->selected && !(kept && resume_kept_stream(in, ds, ref_pts)))
+         refresh_track(in, stream, ref_pts);
+     return true;
+ }
+@@ -4384,15 +4429,14 @@ void demuxer_refresh_track(struct demuxer *demuxer, struct sh_stream *stream,
  
  // This is for demuxer implementations only. demuxer_select_track() sets the
  // logical state, while this function returns the actual state (in case the
@@ -176,7 +176,7 @@ index d1accba..a7c23ad 100644
      return r;
  }
 diff --git a/demux/demux.h b/demux/demux.h
-index 6f2f38c..42b2007 100644
+index 00e3f5a..2c62481 100644
 --- a/demux/demux.h
 +++ b/demux/demux.h
 @@ -69,6 +69,7 @@ struct demux_opts {
@@ -186,4 +186,4 @@ index 6f2f38c..42b2007 100644
 +    bool keep_unselected_video;
      double min_secs;
      double hyst_secs;
-     bool force_seekable;
+     int64_t hyst_bytes;
