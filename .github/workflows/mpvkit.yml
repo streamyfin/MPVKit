@@ -1,0 +1,221 @@
+name: MPVKit
+
+# Builds MPVKit.xcframework, checks it on the iPhone and Apple TV simulators, and publishes it only
+# under a name that has no release yet (scripts/should-publish.sh). A pull request builds and
+# checks without publishing; its zip stays downloadable from the run for 14 days.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      test_name:
+        description: "Publish a prerelease named <podspec version>-<test name>, e.g. test1. Empty: build only, or publish the podspec version when run on main."
+        default: ""
+      platforms:
+        description: "Platforms to build (the combined framework needs these four)"
+        default: "ios,isimulator,tvos,tvsimulator"
+
+# One run per branch. A pull request cancels its older run; main never does, a publish must finish.
+concurrency:
+  group: mpvkit-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+env:
+  ARTIFACT: MPVKit.xcframework.zip
+
+jobs:
+  decide:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.decide.outputs.version }}
+      publish: ${{ steps.decide.outputs.publish }}
+      name: ${{ steps.decide.outputs.name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test the scripts
+        run: |
+          scripts/should-publish.test.sh
+          Checks/third-party.test.sh
+
+      - name: Decide whether to publish
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          TEST_NAME: ${{ inputs.test_name }}
+        run: |
+          # The podspec names the version apps download, so a release starts by bumping it.
+          VERSION=$(sed -n "s/^ *s\.version *= *'\([^']*\)'.*/\1/p" MPVKit.podspec)
+          DECISION=$(scripts/should-publish.sh "$EVENT" "$REF" "$VERSION" "$TEST_NAME")
+          echo "Decision: $DECISION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [[ "$DECISION" == publish\ * ]]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "name=${DECISION#publish }" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: decide
+    runs-on: macos-26
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    outputs:
+      sha256: ${{ steps.zip.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the build tools
+        run: |
+          brew install autoconf automake libtool ninja
+          pipx install meson==1.4.2
+
+      - name: Show Xcode
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks
+
+      # No enable-gpl: the framework must stay LGPL. The build ends with
+      # create-combined-framework.sh, called from main.swift.
+      - name: Build
+        env:
+          PLATFORMS: ${{ inputs.platforms || 'ios,isimulator,tvos,tvsimulator' }}
+          VERSION: ${{ needs.decide.outputs.version }}
+        run: |
+          if [[ ! "$PLATFORMS" =~ ^[a-z,]+$ ]]; then
+            echo "::error::platforms must be a comma separated list, got '$PLATFORMS'"
+            exit 1
+          fi
+          make build platform="$PLATFORMS" version="$VERSION"
+
+      - name: Record the zip
+        id: zip
+        run: |
+          ZIP=dist/MPVKit-combined/$ARTIFACT
+          ls -l "$ZIP"
+          SHA256=$(shasum -a 256 "$ZIP" | cut -d ' ' -f 1)
+          echo "sha256 $SHA256 $(stat -f %z "$ZIP") bytes"
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: dist/MPVKit-combined/${{ env.ARTIFACT }}
+          retention-days: 14
+          compression-level: 0
+          if-no-files-found: error
+
+  check:
+    needs: build
+    runs-on: macos-26
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [ios, tvos]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: ${{ runner.temp }}/artifact
+
+      - name: Check the zip is the one built
+        env:
+          EXPECTED: ${{ needs.build.outputs.sha256 }}
+        run: |
+          SHA256=$(shasum -a 256 "$RUNNER_TEMP/artifact/$ARTIFACT" | cut -d ' ' -f 1)
+          echo "sha256 $SHA256"
+          [ "$SHA256" = "$EXPECTED" ] || { echo "::error::expected $EXPECTED"; exit 1; }
+          unzip -q "$RUNNER_TEMP/artifact/$ARTIFACT" -d "$RUNNER_TEMP/framework"
+          ls "$RUNNER_TEMP/framework"
+
+      - name: Run the checks on the ${{ matrix.platform }} simulator
+        env:
+          CHECKS_LOG_DIR: ${{ runner.temp }}/check-logs
+          PLATFORM: ${{ matrix.platform }}
+        run: Checks/run-checks.sh "$RUNNER_TEMP/framework/MPVKit.xcframework" "$PLATFORM"
+
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: check-logs-${{ matrix.platform }}
+          path: ${{ runner.temp }}/check-logs
+          retention-days: 14
+
+  publish:
+    needs: [decide, build, check]
+    if: needs.decide.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: ${{ runner.temp }}/artifact
+
+      # Only the zip that passed the checks is published.
+      - name: Check the zip is the one checked
+        env:
+          EXPECTED: ${{ needs.build.outputs.sha256 }}
+        run: |
+          SHA256=$(sha256sum "$RUNNER_TEMP/artifact/$ARTIFACT" | cut -d ' ' -f 1)
+          echo "sha256 $SHA256"
+          [ "$SHA256" = "$EXPECTED" ] || { echo "::error::expected $EXPECTED"; exit 1; }
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ needs.decide.outputs.name }}
+          VERSION: ${{ needs.decide.outputs.version }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          TEST_NAME: ${{ inputs.test_name }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          # Asked again right before publishing: a run that started earlier may have published since.
+          DECISION=$(scripts/should-publish.sh "$EVENT" "$REF" "$VERSION" "$TEST_NAME")
+          [ "$DECISION" = "publish $NAME" ] || { echo "::error::now '$DECISION', not 'publish $NAME'"; exit 1; }
+          FILES=("$RUNNER_TEMP/artifact/$ARTIFACT")
+          EXTRA=()
+          if [ -n "$TEST_NAME" ]; then
+            # A test gets its own podspec, whose version is the test's name: apps point podspecUrl at
+            # releases/download/<name>/MPVKit.podspec, and s.source follows s.version. It also pins
+            # the zip's sha256, so CocoaPods refuses a zip that is not the one checked.
+            sed -e "s/^\( *s\.version *= *'\)[^']*'/\1$NAME'/" \
+                -e "s/\(MPVKit\.xcframework\.zip\"\) }/\1, :sha256 => '$SHA256' }/" \
+                MPVKit.podspec > "$RUNNER_TEMP/MPVKit.podspec"
+            grep -q "s.version *= *'$NAME'" "$RUNNER_TEMP/MPVKit.podspec"
+            grep -q ":sha256 => '$SHA256'" "$RUNNER_TEMP/MPVKit.podspec"
+            FILES+=("$RUNNER_TEMP/MPVKit.podspec")
+            EXTRA+=(--prerelease)
+          fi
+          # gh release create fails when the release exists: nothing published is ever replaced.
+          gh release create "$NAME" "${FILES[@]}" --target "$GITHUB_SHA" --title "$NAME" \
+            --notes-file RELEASE_NOTES.md "${EXTRA[@]}"
+          gh release view "$NAME" --json assets --jq '.assets[] | [.name, .size, .digest] | @tsv'
