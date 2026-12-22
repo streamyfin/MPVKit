@@ -1,5 +1,5 @@
 diff --git a/demux/demux.c b/demux/demux.c
-index 296993b..59334e2 100644
+index 296993b..43c7eee 100644
 --- a/demux/demux.c
 +++ b/demux/demux.c
 @@ -109,6 +109,7 @@ const struct m_sub_options demux_conf = {
@@ -82,7 +82,27 @@ index 296993b..59334e2 100644
          ds->reader_head = dp;
          ds->skip_to_keyframe = false;
      }
-@@ -2671,6 +2685,8 @@ static void update_opts(struct demuxer *demuxer)
+@@ -2269,13 +2283,17 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
+ 
+     adjust_seek_range_on_packet(ds, dp);
+ 
++    // Pruning can take the packet of a kept stream, which has no reader.
++    bool segmented = dp->segmented;
++    double end = dp->end;
++
+     // May need to reduce backward cache.
+     prune_old_packets(in);
+ 
+     // Possibly update duration based on highest TS demuxed (but ignore subs).
+     if (stream->type != STREAM_SUB) {
+-        if (dp->segmented)
+-            ts = MP_PTS_MIN(ts, dp->end);
++        if (segmented)
++            ts = MP_PTS_MIN(ts, end);
+         if (ts > in->highest_av_pts) {
+             in->highest_av_pts = ts;
+             double duration = in->highest_av_pts - in->d_thread->start_time;
+@@ -2671,6 +2689,8 @@ static void update_opts(struct demuxer *demuxer)
          in->max_bytes_bw = 0;
          in->using_network_cache_opts = false;
      }
@@ -91,7 +111,7 @@ index 296993b..59334e2 100644
  
      if (in->seekable_cache && opts->disk_cache && !in->cache) {
          in->cache = demux_cache_create(in->global, in->log);
-@@ -4013,7 +4029,9 @@ static void execute_cache_seek(struct demux_internal *in,
+@@ -4013,7 +4033,9 @@ static void execute_cache_seek(struct demux_internal *in,
          struct demux_stream *ds = in->streams[n]->ds;
          struct demux_queue *queue = range->streams[n];
  
@@ -102,7 +122,7 @@ index 296993b..59334e2 100644
          ds->reader_head = target;
          ds->skip_to_keyframe = !target;
          if (ds->reader_head)
-@@ -4045,7 +4063,7 @@ static void execute_cache_seek(struct demux_internal *in,
+@@ -4045,7 +4067,7 @@ static void execute_cache_seek(struct demux_internal *in,
          for (int n = 0; n < in->num_streams; n++) {
              struct demux_stream *ds = in->streams[n]->ds;
  
@@ -111,7 +131,7 @@ index 296993b..59334e2 100644
          }
  
          MP_VERBOSE(in, "resuming demuxer to end of cached range\n");
-@@ -4284,6 +4302,32 @@ static void refresh_track(struct demux_internal *in, struct sh_stream *stream,
+@@ -4284,6 +4306,32 @@ static void refresh_track(struct demux_internal *in, struct sh_stream *stream,
      }
  }
  
@@ -144,7 +164,7 @@ index 296993b..59334e2 100644
  static bool select_track(struct demux_internal *in,
                           struct sh_stream *stream,
                           double ref_pts, bool selected)
-@@ -4292,10 +4336,11 @@ static bool select_track(struct demux_internal *in,
+@@ -4292,10 +4340,11 @@ static bool select_track(struct demux_internal *in,
      if (ds->selected == selected)
          return false;
      MP_VERBOSE(in, "%sselect track %d\n", selected ? "" : "de", stream->index);
@@ -157,7 +177,7 @@ index 296993b..59334e2 100644
          refresh_track(in, stream, ref_pts);
      return true;
  }
-@@ -4384,15 +4429,14 @@ void demuxer_refresh_track(struct demuxer *demuxer, struct sh_stream *stream,
+@@ -4384,15 +4433,14 @@ void demuxer_refresh_track(struct demuxer *demuxer, struct sh_stream *stream,
  
  // This is for demuxer implementations only. demuxer_select_track() sets the
  // logical state, while this function returns the actual state (in case the
