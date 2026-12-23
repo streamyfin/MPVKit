@@ -397,6 +397,14 @@ private class BuildMPV: BaseBuild {
             "-Djpeg=disabled",
             "-Dvapoursynth=disabled",
             "-Drubberband=disabled",
+
+            // Never let mpv pick these up from the build machine (Homebrew ships them):
+            // none exist on iOS or tvOS and the app fails to link when they leak in.
+            "-Dsixel=disabled",
+            "-Ddvdnav=disabled",
+            "-Dx11=disabled",
+            "-Dx11-clipboard=disabled",
+
             // mpv 0.42 libcurl backend (HTTP/2, HTTP/3, connection reuse) is opt-in;
             // keep the FFmpeg lavf networking path for deterministic cross-builds.
             "-Dlibcurl=disabled",
