@@ -7,8 +7,8 @@ Subject: [PATCH] Add avfoundation support
  meson.build                 |    8 +
  meson.options               |    1 +
  video/out/vo.c              |    8 +
- video/out/vo_avfoundation.m | 1281 +++++++++++++++++++++++++++++++++++
- 4 files changed, 1298 insertions(+)
+ video/out/vo_avfoundation.m | 1319 +++++++++++++++++++++++++++++++++++
+ 4 files changed, 1336 insertions(+)
  create mode 100644 video/out/vo_avfoundation.m
 
 diff --git a/meson.build b/meson.build
@@ -70,10 +70,10 @@ index c9cde30478..64484b1b71 100644
  
 diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
 new file mode 100644
-index 0000000000..7919faeaa2
+index 0000000000..fdac77a5af
 --- /dev/null
 +++ b/video/out/vo_avfoundation.m
-@@ -0,0 +1,1281 @@
+@@ -0,0 +1,1319 @@
 +/*
 + * This file is part of mpv.
 + *
@@ -161,6 +161,9 @@ index 0000000000..7919faeaa2
 +    
 +    // Display resolution for scaling subtitles (0 = no upscaling)
 +    int display_height;
++
++    // Core Image refused a frame since the last reconfig; keeps the log to one line
++    bool warned_no_image;
 +};
 +
 +// Helper to sync OSD layer frame with display layer bounds
@@ -725,6 +728,20 @@ index 0000000000..7919faeaa2
 +    talloc_free(list);
 +}
 +
++// Core Image has no reader for some pixel formats and returns nil for them, without
++// an error. The frame then goes out unconverted and without its subtitles: say so.
++static void warn_no_image(struct vo *vo, CVPixelBufferRef videoBuffer)
++{
++    struct priv *p = vo->priv;
++
++    if (p->warned_no_image)
++        return;
++    p->warned_no_image = true;
++    OSType format = CVPixelBufferGetPixelFormatType(videoBuffer);
++    MP_ERR(vo, "Core Image cannot read pixel format %s, subtitles are not drawn\n",
++           mp_tag_str(CFSwapInt32HostToBig(format)));
++}
++
 +// Composite subtitle onto video frame using Core Image (GPU) - HDR compatible
 +static CVPixelBufferRef composite_frame(struct vo *vo, CVPixelBufferRef videoBuffer)
 +{
@@ -785,6 +802,7 @@ index 0000000000..7919faeaa2
 +            CGColorSpaceRelease(fallbackColorSpace);
 +        
 +        if (!videoImage) {
++            warn_no_image(vo, videoBuffer);
 +            CVPixelBufferRelease(outputBuffer);
 +            return NULL;
 +        }
@@ -843,6 +861,53 @@ index 0000000000..7919faeaa2
 +    }
 +    
 +    return outputBuffer;
++}
++
++// Convert a frame without subtitles to the composite output format, so that every
++// frame in composite mode has the same one. NULL when the frame must go out as is.
++static CVPixelBufferRef convert_frame(struct vo *vo, CVPixelBufferRef videoBuffer)
++{
++    struct priv *p = vo->priv;
++    size_t videoW = CVPixelBufferGetWidth(videoBuffer);
++    size_t videoH = CVPixelBufferGetHeight(videoBuffer);
++    OSType sourceFormat = CVPixelBufferGetPixelFormatType(videoBuffer);
++
++    if (!create_output_pool(vo, (int)videoW, (int)videoH, sourceFormat)) {
++        MP_ERR(vo, "Failed to create output pool for format conversion\n");
++        return NULL;
++    }
++
++    CVPixelBufferRef convertedBuffer = NULL;
++    CVReturn status = CVPixelBufferPoolCreatePixelBuffer(
++        kCFAllocatorDefault, p->outputPool, &convertedBuffer);
++    if (status != kCVReturnSuccess || !convertedBuffer)
++        return NULL;
++
++    copy_hdr_metadata(videoBuffer, convertedBuffer);
++
++    @autoreleasepool {
++        CGColorSpaceRef colorSpace = CVImageBufferGetColorSpace(videoBuffer);
++        CIImage *videoImage = colorSpace ?
++            [CIImage imageWithCVPixelBuffer:videoBuffer options:@{kCIImageColorSpace: (__bridge id)colorSpace}] :
++            [CIImage imageWithCVPixelBuffer:videoBuffer];
++
++        if (!videoImage) {
++            warn_no_image(vo, videoBuffer);
++            CVPixelBufferRelease(convertedBuffer);
++            return NULL;
++        }
++
++        if (colorSpace) {
++            [p->ciContext render:videoImage
++                 toCVPixelBuffer:convertedBuffer
++                          bounds:videoImage.extent
++                      colorSpace:colorSpace];
++        } else {
++            [p->ciContext render:videoImage toCVPixelBuffer:convertedBuffer];
++        }
++    }
++
++    return convertedBuffer;
 +}
 +
 +static int preinit(struct vo *vo)
@@ -979,12 +1044,12 @@ index 0000000000..7919faeaa2
 +        if (!frame->redraw && !frame->repeat)
 +            mpi = mp_image_new_ref(frame->current);
 +
-+        talloc_free(p->next_image);
++        // Also clears the pointer: the early returns below leave it as is, and a
++        // redraw would read the freed frame.
++        mp_image_unrefp(&p->next_image);
 +        
-+        if (!mpi) {
-+            p->next_image = NULL;
++        if (!mpi)
 +            return true;
-+        }
 +        
 +        double pts = mpi->pts;
 +        if (pts == MP_NOPTS_VALUE && frame->current)
@@ -1025,51 +1090,14 @@ index 0000000000..7919faeaa2
 +                finalBuffer = composited;
 +                needsRelease = true;
 +            } else {
-+                // No subtitles to composite, but still convert to consistent format
-+                // This ensures all frames in composite mode use the same pixel format
-+                size_t videoW = CVPixelBufferGetWidth(pixbuf);
-+                size_t videoH = CVPixelBufferGetHeight(pixbuf);
-+                OSType sourceFormat = CVPixelBufferGetPixelFormatType(pixbuf);
-+
-+                if (!create_output_pool(vo, (int)videoW, (int)videoH, sourceFormat)) {
-+                    MP_ERR(vo, "Failed to create output pool for format conversion\n");
-+                    goto error;
-+                }
-+
-+                CVPixelBufferRef convertedBuffer = NULL;
-+                CVReturn status = CVPixelBufferPoolCreatePixelBuffer(
-+                    kCFAllocatorDefault, p->outputPool, &convertedBuffer);
-+
-+                if (status == kCVReturnSuccess && convertedBuffer) {
-+                    copy_hdr_metadata(pixbuf, convertedBuffer);
-+
-+                    @autoreleasepool {
-+                        CGColorSpaceRef srcColorSpace = CVImageBufferGetColorSpace(pixbuf);
-+                        CIImage *videoImage = srcColorSpace ?
-+                            [CIImage imageWithCVPixelBuffer:pixbuf options:@{kCIImageColorSpace: (__bridge id)srcColorSpace}] :
-+                            [CIImage imageWithCVPixelBuffer:pixbuf];
-+
-+                        if (videoImage) {
-+                            CGColorSpaceRef outputColorSpace = CVImageBufferGetColorSpace(pixbuf);
-+                            if (outputColorSpace) {
-+                                [p->ciContext render:videoImage
-+                                     toCVPixelBuffer:convertedBuffer
-+                                              bounds:videoImage.extent
-+                                          colorSpace:outputColorSpace];
-+                            } else {
-+                                [p->ciContext render:videoImage toCVPixelBuffer:convertedBuffer];
-+                            }
-+                            finalBuffer = convertedBuffer;
-+                            needsRelease = true;
-+                        } else {
-+                            CVPixelBufferRelease(convertedBuffer);
-+                        }
-+                    }
++                CVPixelBufferRef converted = convert_frame(vo, pixbuf);
++                if (converted) {
++                    finalBuffer = converted;
++                    needsRelease = true;
 +                }
 +            }
 +        }
 +
-+error:
 +        // Create and enqueue sample buffer
 +        CMTimebaseRef timebase = [p->displayLayer controlTimebase];
 +        CMTime presentationTime = timebase ? CMTimebaseGetTime(timebase) : kCMTimeInvalid;
@@ -1135,12 +1163,17 @@ index 0000000000..7919faeaa2
 +
 +static int query_format(struct vo *vo, int format)
 +{
++    struct priv *p = vo->priv;
++
 +    switch (format) {
 +        case IMGFMT_VIDEOTOOLBOX:  // Hardware decoded (zero-copy)
 +        case IMGFMT_NV12:          // Software decoded (common)
-+        case IMGFMT_420P:          // YUV420P (very common)
 +        case IMGFMT_P010:          // 10-bit (HDR software decode)
 +            return 1;
++        case IMGFMT_420P:          // YUV420P (very common)
++            // Core Image cannot read three planes, so compositing would lose the
++            // subtitles. Refused, mpv converts the frame to NV12 first.
++            return !p->composite_osd;
 +        default:
 +            return 0;
 +    }
@@ -1193,6 +1226,7 @@ index 0000000000..7919faeaa2
 +    // frames with different dimensions must be cleared. Otherwise, the PiP window
 +    // won't resize to match the new video dimensions.
 +    [p->displayLayer flushAndRemoveImage];
++    p->warned_no_image = false;
 +    
 +    // Clear subtitles when video configuration changes
 +    clear_subtitle_state(vo);
@@ -1290,6 +1324,10 @@ index 0000000000..7919faeaa2
 +
 +            if (pixbuf) {
 +                CVPixelBufferRef composited = composite_frame(vo, pixbuf);
++                // Nothing to draw any more: send the bare frame, or the last subtitle
++                // stays on screen until playback resumes.
++                if (!composited)
++                    composited = convert_frame(vo, pixbuf);
 +                if (composited) {
 +                    CMTimebaseRef timebase = [p->displayLayer controlTimebase];
 +                    CMTime presentationTime = timebase ? CMTimebaseGetTime(timebase) : kCMTimeInvalid;
