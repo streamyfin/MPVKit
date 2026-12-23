@@ -4,9 +4,12 @@
 //   mpvkit-check features <file>            one "<kind> <name>" per line (decoder, demuxer, filter)
 //   mpvkit-check play <url> [name=value...] plays to the end with no output
 //   mpvkit-check session <url>              plays on ao_audiounit in a session the host configured
+//   mpvkit-check overlay <url> <subtitles> [name=value...]
+//                                           subtitles composited into the frames of vo_avfoundation
 //
 // Prints one line per check and exits 1 when one of them fails.
 #import <AVFAudio/AVFAudio.h>
+#import <AVFoundation/AVFoundation.h>
 #import <Foundation/Foundation.h>
 #include <MPVKit/MPVKit.h>
 
@@ -92,23 +95,132 @@ static void checkSession(const char *url) {
     });
 }
 
+/// The layer handed to mpv: keeps the last frame it was given instead of showing it.
+@interface CaptureLayer : AVSampleBufferDisplayLayer
+@end
+static CVPixelBufferRef lastFrame;
+static int frameCount;
+
+@implementation CaptureLayer
+- (void)enqueueSampleBuffer:(CMSampleBufferRef)sample {
+    @synchronized(CaptureLayer.class) {
+        CVPixelBufferRelease(lastFrame);
+        lastFrame = CVPixelBufferRetain(CMSampleBufferGetImageBuffer(sample));
+        frameCount++;
+    }
+}
+@end
+
+/// Runs mpv's events until a frame newer than `count` arrives. NULL when none does in `seconds`.
+static CVPixelBufferRef nextFrameWithin(mpv_handle *mpv, int count, double seconds) CF_RETURNS_RETAINED {
+    NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:seconds];
+    while (limit.timeIntervalSinceNow > 0) {
+        mpv_event *event = mpv_wait_event(mpv, 0.05);
+        if (event->event_id == MPV_EVENT_LOG_MESSAGE) {
+            mpv_event_log_message *m = event->data;
+            fprintf(stderr, "[%s] %s", m->prefix, m->text);
+        }
+        @synchronized(CaptureLayer.class) {
+            if (frameCount > count) return CVPixelBufferRetain(lastFrame);
+        }
+    }
+    return NULL;
+}
+
+/// Share of the bytes that differ between two frames, 1 when they cannot be compared.
+static double difference(CVPixelBufferRef a, CVPixelBufferRef b) {
+    if (!a || !b || CVPixelBufferGetPixelFormatType(a) != CVPixelBufferGetPixelFormatType(b)) return 1;
+    size_t differing = 0, total = 0, planes = MAX(CVPixelBufferGetPlaneCount(a), 1);
+    CVPixelBufferLockBaseAddress(a, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferLockBaseAddress(b, kCVPixelBufferLock_ReadOnly);
+    for (size_t plane = 0; plane < planes; plane++) {
+        const uint8_t *x = CVPixelBufferIsPlanar(a) ? CVPixelBufferGetBaseAddressOfPlane(a, plane) : CVPixelBufferGetBaseAddress(a);
+        const uint8_t *y = CVPixelBufferIsPlanar(b) ? CVPixelBufferGetBaseAddressOfPlane(b, plane) : CVPixelBufferGetBaseAddress(b);
+        size_t strideX = CVPixelBufferIsPlanar(a) ? CVPixelBufferGetBytesPerRowOfPlane(a, plane) : CVPixelBufferGetBytesPerRow(a);
+        size_t strideY = CVPixelBufferIsPlanar(b) ? CVPixelBufferGetBytesPerRowOfPlane(b, plane) : CVPixelBufferGetBytesPerRow(b);
+        size_t rows = CVPixelBufferIsPlanar(a) ? CVPixelBufferGetHeightOfPlane(a, plane) : CVPixelBufferGetHeight(a);
+        size_t used = CVPixelBufferIsPlanar(a) ? CVPixelBufferGetWidthOfPlane(a, plane)
+                                              : CVPixelBufferGetWidth(a) * 8; // 64RGBAHalf, the composited format
+        for (size_t row = 0; row < rows; row++)
+            for (size_t i = 0; i < used; i++, total++) differing += x[row * strideX + i] != y[row * strideY + i];
+    }
+    CVPixelBufferUnlockBaseAddress(b, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferUnlockBaseAddress(a, kCVPixelBufferLock_ReadOnly);
+    return total ? (double)differing / total : 1;
+}
+
+/// In pause: the first frame must carry the subtitle, turning the subtitle off must send a bare one.
+static void checkOverlay(const char *url, const char *subtitles, NSDictionary<NSString *, NSString *> *options) {
+    CaptureLayer *layer = [CaptureLayer layer];
+    mpv_handle *mpv = mpv_create();
+    int64_t wid = (int64_t)(__bridge void *)layer;
+    mpv_set_option(mpv, "wid", MPV_FORMAT_INT64, &wid);
+    NSMutableDictionary *all = [@{@"config" : @"no", @"vo" : @"avfoundation", @"avfoundation-composite-osd" : @"yes", @"ao" : @"null",
+        @"pause" : @"yes", @"hwdec" : @"no", @"sub-files" : @(subtitles), @"sid" : @"1",
+        @"sub-font-size" : @"240"} mutableCopy]; // a third of the height: the clip is 72 lines high
+    [all addEntriesFromDictionary:options];
+    for (NSString *name in all) {
+        int status = mpv_set_option_string(mpv, name.UTF8String, [all[name] UTF8String]);
+        if (status < 0) report(NO, [NSString stringWithFormat:@"option %@: %s", name, mpv_error_string(status)]);
+    }
+    mpv_request_log_messages(mpv, "warn");
+    mpv_initialize(mpv);
+    const char *load[] = {"loadfile", url, NULL};
+    mpv_command(mpv, load);
+
+    CVPixelBufferRef text = nextFrameWithin(mpv, 0, 20);
+    // Lets the redraws that follow the start go by, so the next frame is the one asked for.
+    int seen = frameCount;
+    for (CVPixelBufferRef extra; (extra = nextFrameWithin(mpv, seen, 0.5)); seen = frameCount) { CVPixelBufferRelease(text); text = extra; }
+    char *format = mpv_get_property_string(mpv, "video-out-params/pixelformat");
+    NSString *output = @(format ?: "none");
+    mpv_free(format);
+
+    mpv_set_property_string(mpv, "sid", "no");
+    CVPixelBufferRef removed = nextFrameWithin(mpv, seen, 5);
+    @synchronized(CaptureLayer.class) { seen = frameCount; }
+    // A new draw of the same picture with no subtitle: what both frames are compared with.
+    // no-osd, or mpv draws its seek bar on it.
+    mpv_command_string(mpv, "no-osd seek 0 absolute+exact");
+    CVPixelBufferRef bare = nextFrameWithin(mpv, seen, 5);
+
+    double drawn = difference(text, bare), left = difference(removed, bare);
+    // Letters cover a part of the picture: all of it changing would be a colour shift, not text. Drawing
+    // any overlay also rounds about 0.5% of the bytes differently; the letters change more than 4%.
+    report(bare && drawn > 0.02 && drawn < 0.6, [NSString stringWithFormat:@"subtitle drawn on a %@ frame (%.1f%% differs)", output, drawn * 100]);
+    report(removed && bare && left == 0, removed ? [NSString stringWithFormat:@"subtitle gone when turned off in pause (%.1f%% differs)", left * 100]
+                                               : @"subtitle gone when turned off in pause (no new frame)");
+    CVPixelBufferRelease(text);
+    CVPixelBufferRelease(removed);
+    CVPixelBufferRelease(bare);
+    mpv_terminate_destroy(mpv);
+}
+
+/// name=value arguments from `first` on.
+static NSDictionary<NSString *, NSString *> *optionsFrom(int first, int argc, char **argv) {
+    NSMutableDictionary *options = [NSMutableDictionary dictionary];
+    for (int i = first; i < argc; i++) {
+        NSString *option = @(argv[i]);
+        NSRange equal = [option rangeOfString:@"="];
+        if (equal.location != NSNotFound)
+            options[[option substringToIndex:equal.location]] = [option substringFromIndex:equal.location + 1];
+    }
+    return options;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         NSString *mode = argc > 1 ? @(argv[1]) : @"";
         if ([mode isEqual:@"licence"]) checkLicence();
         else if ([mode isEqual:@"features"] && argc > 2) checkFeatures(argv[2]);
         else if ([mode isEqual:@"session"] && argc > 2) checkSession(argv[2]);
+        else if ([mode isEqual:@"overlay"] && argc > 3) checkOverlay(argv[2], argv[3], optionsFrom(4, argc, argv));
         else if ([mode isEqual:@"play"] && argc > 2) {
             NSMutableDictionary *options = [@{@"ao" : @"null", @"ao-null-untimed" : @"yes", @"untimed" : @"yes"} mutableCopy];
-            for (int i = 3; i < argc; i++) {
-                NSString *option = @(argv[i]);
-                NSRange equal = [option rangeOfString:@"="];
-                if (equal.location != NSNotFound)
-                    options[[option substringToIndex:equal.location]] = [option substringFromIndex:equal.location + 1];
-            }
+            [options addEntriesFromDictionary:optionsFrom(3, argc, argv)];
             play(argv[2], options, nil);
         } else {
-            fprintf(stderr, "usage: mpvkit-check licence | features <file> | play <url> [name=value...] | session <url>\n");
+            fprintf(stderr, "usage: mpvkit-check licence | features <file> | play <url> [name=value...] | session <url> | overlay <url> <subtitles> [name=value...]\n");
             return 2;
         }
     }

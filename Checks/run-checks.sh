@@ -170,4 +170,11 @@ fi
 check session session "$HERE/media/tone.flac"
 result session "session: "
 
+# 7. Subtitles composited into the frames, on the path iPhones use. The clip decodes to yuv420p, which
+# Core Image cannot read; nv12 is the format it can, so that one shows the redraw alone.
+check overlay overlay "$HERE/media/hls/main.m3u8" "$HERE/media/overlay.srt"
+result overlay "overlay: "
+check overlay-nv12 overlay "$HERE/media/hls/main.m3u8" "$HERE/media/overlay.srt" vf=format=nv12
+result overlay-nv12 "overlay from nv12: "
+
 [ "$FAILURES" -eq 0 ]
