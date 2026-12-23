@@ -7,8 +7,8 @@ Subject: [PATCH] Add avfoundation support
  meson.build                 |    8 +
  meson.options               |    1 +
  video/out/vo.c              |    8 +
- video/out/vo_avfoundation.m | 1281 +++++++++++++++++++++++++++++++++++
- 4 files changed, 1298 insertions(+)
+ video/out/vo_avfoundation.m | 1285 +++++++++++++++++++++++++++++++++++
+ 4 files changed, 1302 insertions(+)
  create mode 100644 video/out/vo_avfoundation.m
 
 diff --git a/meson.build b/meson.build
@@ -73,7 +73,7 @@ new file mode 100644
 index 0000000000..8155d7a0e8
 --- /dev/null
 +++ b/video/out/vo_avfoundation.m
-@@ -0,0 +1,1318 @@
+@@ -0,0 +1,1322 @@
 +/*
 + * This file is part of mpv.
 + *
@@ -1224,6 +1224,10 @@ index 0000000000..8155d7a0e8
 +    struct priv *p = vo->priv;
 +    
 +    MP_VERBOSE(vo, "reconfig: %dx%d\n", params->w, params->h);
++    
++    // The retained frame belongs to the old configuration. A paused redraw
++    // would draw subtitles for the new pixel aspect onto it.
++    mp_image_unrefp(&p->next_image);
 +    
 +    // Flush the display layer when video configuration changes
 +    // This is critical for PiP: when a new video starts (e.g., autoplay), the old
