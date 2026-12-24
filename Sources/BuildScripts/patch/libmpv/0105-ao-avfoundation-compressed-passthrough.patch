@@ -1,120 +1,40 @@
-E-AC-3 (Dolby Atmos) passthrough to the system's Dolby decoder on iOS/tvOS.
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Khan <khan.schroderturner@gmail.com>
+Date: Wed, 23 Dec 2026 10:17:51 -0600
+Subject: [PATCH] ao_avfoundation: pass AC-3 and E-AC-3 through to AVPlayer
 
-ao_audiounit refuses a bitstream, so with --ao=audiounit,avfoundation and
---audio-spdif=eac3 mpv hands E-AC-3 to ao_avfoundation, whose compressed sink
-feeds it to an AVPlayer; PCM stays on audiounit. A sink that cannot play the
-stream asks the player to decode that track to PCM instead.
+Decoded audio loses Dolby Atmos: the objects of an E-AC-3 JOC stream only
+reach a receiver in the bitstream. With ao-avfoundation-accept-compressed,
+the output takes mpv's IEC 61937 bursts, unpacks them to the elementary
+stream and serves it to an AVPlayer through a resource loader; the system
+then sends it on as it does for its own player. ao_audiounit refuses
+spdif formats, so --ao=audiounit,avfoundation keeps it for PCM. A
+bitstream the player rejects falls back to PCM
+(AO_EVENT_PASSTHROUGH_FAILED).
 
-Ported from edde746/mpv-build (0a3e5a9), patches/mpv/pool, onto MPVKit 0001-0007:
-0003 (in place of MPVKit's 0003 hunks for the files it shares), 0005, 0006,
-0015, 0019-0023, 0026-0028, 0033, 0034, 0036, 0037, 0040-0042. Left out: the
-ao_spatial parts of 0040-0042 (0039, TrueHD/DTS:X, is not ported).
+The player holds seconds of audio it has not played yet
+(ao-avfoundation-compressed-lead), so the output stays playing after EOF
+until that has played, and a pause there reaches the player
+(driver_drains, ao_driver_drained).
+
+Ported from edde746/mpv-build (GPL-3.0), the sink Plezy ships, without
+its macOS ao_coreaudio changes.
+---
+ audio/decode/ad_spdif.c     |    6 +-
+ audio/out/ao.c              |    7 +
+ audio/out/ao.h              |    4 +
+ audio/out/ao_audiounit.m    |    8 +
+ audio/out/ao_avfoundation.m | 1241 +++++++++++++++++++++++++++++++++--
+ audio/out/buffer.c          |   41 +-
+ audio/out/internal.h        |   13 +-
+ player/audio.c              |   59 +-
+ 8 files changed, 1327 insertions(+), 52 deletions(-)
 
 diff --git a/audio/decode/ad_spdif.c b/audio/decode/ad_spdif.c
-index 2c0c8d2..e5a429a 100644
+index 0bce4c6..a237047 100644
 --- a/audio/decode/ad_spdif.c
 +++ b/audio/decode/ad_spdif.c
-@@ -22,6 +22,7 @@
- 
- #include <libavformat/avformat.h>
- #include <libavcodec/avcodec.h>
-+#include <libavutil/intreadwrite.h>
- #include <libavutil/opt.h>
- 
- #include "audio/aframe.h"
-@@ -37,6 +38,7 @@
- #include "options/options.h"
- 
- #define OUTBUF_SIZE 65536
-+#define TRUEHD_MAJOR_SYNC_WARN_INTERVAL 6000
- 
- struct spdifContext {
-     struct mp_log   *log;
-@@ -48,6 +50,10 @@ struct spdifContext {
-     uint8_t          out_buffer[OUTBUF_SIZE];
-     bool             need_close;
-     bool             use_dts_hd;
-+    bool             codec_params_probed;
-+    int              codec_profile;
-+    int              codec_rate;
-+    unsigned int     dropped_startup_packets;
-     struct mp_aframe *fmt;
-     int              sstride;
-     struct mp_aframe_pool *pool;
-@@ -74,14 +80,12 @@ static int write_packet(void *p, const uint8_t *buf, int buf_size)
-     return buf_size;
- }
- 
--// (called on both filter destruction _and_ if lavf fails to init)
--static void ad_spdif_destroy(struct mp_filter *da)
-+static void close_lavf_context(struct spdifContext *spdif_ctx, bool write_trailer)
- {
--    struct spdifContext *spdif_ctx = da->priv;
--    AVFormatContext     *lavf_ctx  = spdif_ctx->lavf_ctx;
-+    AVFormatContext *lavf_ctx  = spdif_ctx->lavf_ctx;
- 
-     if (lavf_ctx) {
--        if (spdif_ctx->need_close)
-+        if (write_trailer && spdif_ctx->need_close)
-             av_write_trailer(lavf_ctx);
-         if (lavf_ctx->pb)
-             av_freep(&lavf_ctx->pb->buffer);
-@@ -89,9 +93,32 @@ static void ad_spdif_destroy(struct mp_filter *da)
-         avformat_free_context(lavf_ctx);
-         spdif_ctx->lavf_ctx = NULL;
-     }
-+    spdif_ctx->need_close = false;
-+    TA_FREEP(&spdif_ctx->fmt);
-+}
-+
-+// (called on both filter destruction _and_ if lavf fails to init)
-+static void ad_spdif_destroy(struct mp_filter *da)
-+{
-+    struct spdifContext *spdif_ctx = da->priv;
-+
-+    close_lavf_context(spdif_ctx, true);
-     mp_free_av_packet(&spdif_ctx->avpkt);
- }
- 
-+static void ad_spdif_reset(struct mp_filter *da)
-+{
-+    struct spdifContext *spdif_ctx = da->priv;
-+
-+    close_lavf_context(spdif_ctx, false);
-+    spdif_ctx->dropped_startup_packets = 0;
-+}
-+
-+static bool truehd_has_major_sync(const AVPacket *pkt)
-+{
-+    return pkt->size >= 8 && AV_RB32(pkt->data + 4) == 0xf8726fba;
-+}
-+
- static void determine_codec_params(struct mp_filter *da, AVPacket *pkt,
-                                    int *out_profile, int *out_rate)
- {
-@@ -171,10 +198,17 @@ static int init_filter(struct mp_filter *da)
- 
-     AVPacket *pkt = spdif_ctx->avpkt;
- 
--    int profile = AV_PROFILE_UNKNOWN;
--    int c_rate = 0;
--    determine_codec_params(da, pkt, &profile, &c_rate);
--    MP_VERBOSE(da, "In: profile=%d samplerate=%d\n", profile, c_rate);
-+    if (!spdif_ctx->codec_params_probed) {
-+        spdif_ctx->codec_profile = AV_PROFILE_UNKNOWN;
-+        determine_codec_params(da, pkt, &spdif_ctx->codec_profile,
-+                               &spdif_ctx->codec_rate);
-+        spdif_ctx->codec_params_probed = true;
-+        MP_VERBOSE(da, "In: profile=%d samplerate=%d\n",
-+                   spdif_ctx->codec_profile, spdif_ctx->codec_rate);
-+    }
-+
-+    int profile = spdif_ctx->codec_profile;
-+    int c_rate = spdif_ctx->codec_rate;
- 
-     AVFormatContext *lavf_ctx  = avformat_alloc_context();
-     if (!lavf_ctx)
-@@ -252,7 +286,11 @@ static int init_filter(struct mp_filter *da)
+@@ -306,7 +306,11 @@ static int init_filter(struct mp_filter *da)
      }
      case AV_CODEC_ID_EAC3:
          sample_format                   = AF_FORMAT_S_EAC3;
@@ -127,67 +47,6 @@ index 2c0c8d2..e5a429a 100644
          num_channels                    = 2;
          break;
      case AV_CODEC_ID_MP3:
-@@ -318,6 +356,7 @@ static void ad_spdif_process(struct mp_filter *da)
-     struct demux_packet *mpkt = inframe.data;
-     struct mp_aframe *out = NULL;
-     double pts = mpkt->pts;
-+    bool drop_packet = false;
- 
-     if (!spdif_ctx->avpkt) {
-         spdif_ctx->avpkt = av_packet_alloc();
-@@ -326,6 +365,22 @@ static void ad_spdif_process(struct mp_filter *da)
-     mp_set_av_packet(spdif_ctx->avpkt, mpkt, NULL);
-     spdif_ctx->avpkt->pts = spdif_ctx->avpkt->dts = 0;
-     if (!spdif_ctx->lavf_ctx) {
-+        // A fresh TrueHD spdif muxer needs a major sync to initialize its
-+        // stream parameters, so wait for major sync before initializing.
-+        if (spdif_ctx->codec_id == AV_CODEC_ID_TRUEHD &&
-+            !truehd_has_major_sync(spdif_ctx->avpkt))
-+        {
-+            spdif_ctx->dropped_startup_packets++;
-+            if (spdif_ctx->dropped_startup_packets %
-+                TRUEHD_MAJOR_SYNC_WARN_INTERVAL == 0)
-+            {
-+                MP_WARN(da, "Still waiting for TrueHD major sync after "
-+                         "dropping %u packets.\n",
-+                        spdif_ctx->dropped_startup_packets);
-+            }
-+            drop_packet = true;
-+            goto done;
-+        }
-         if (init_filter(da) < 0)
-             goto done;
-         mp_assert(spdif_ctx->avpkt);
-@@ -339,6 +394,12 @@ static void ad_spdif_process(struct mp_filter *da)
-         MP_ERR(da, "spdif mux error: '%s'\n", mp_strerror(AVUNERROR(ret)));
-         goto done;
-     }
-+    if (spdif_ctx->dropped_startup_packets) {
-+        MP_VERBOSE(da, "dropped %u TrueHD packet%s before major sync\n",
-+                   spdif_ctx->dropped_startup_packets,
-+                   spdif_ctx->dropped_startup_packets == 1 ? "" : "s");
-+        spdif_ctx->dropped_startup_packets = 0;
-+    }
- 
-     out = mp_aframe_new_ref(spdif_ctx->fmt);
-     int samples = spdif_ctx->out_buffer_len / spdif_ctx->sstride;
-@@ -360,6 +421,8 @@ done:
-     talloc_free(mpkt);
-     if (out) {
-         mp_pin_in_write(da->ppins[1], MAKE_FRAME(MP_FRAME_AUDIO, out));
-+    } else if (drop_packet) {
-+        mp_filter_internal_mark_progress(da);
-     } else {
-         mp_filter_internal_mark_failed(da);
-     }
-@@ -423,6 +486,7 @@ static const struct mp_filter_info ad_spdif_filter = {
-     .name = "ad_spdif",
-     .priv_size = sizeof(struct spdifContext),
-     .process = ad_spdif_process,
-+    .reset = ad_spdif_reset,
-     .destroy = ad_spdif_destroy,
- };
- 
 diff --git a/audio/out/ao.c b/audio/out/ao.c
 index 4e5e9e3..e1007f4 100644
 --- a/audio/out/ao.c
@@ -229,10 +88,10 @@ index ce044fd..c3d4918 100644
  
  struct ao_hotplug;
 diff --git a/audio/out/ao_audiounit.m b/audio/out/ao_audiounit.m
-index 7b56c1b..ac6f275 100644
+index 9380b34..26bbfb6 100644
 --- a/audio/out/ao_audiounit.m
 +++ b/audio/out/ao_audiounit.m
-@@ -117,6 +117,14 @@ static bool init_audiounit(struct ao *ao)
+@@ -121,6 +121,14 @@ static bool init_audiounit(struct ao *ao)
      // Set once ao->channels is a layout we chose, not one read from the unit.
      bool declare_layout = false;
  
@@ -248,7 +107,7 @@ index 7b56c1b..ac6f275 100644
  
      AVAudioSessionCategoryOptions options = 0;
 diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
-index c13f601..f583a8b 100644
+index c4ddf57..ffc7253 100644
 --- a/audio/out/ao_avfoundation.m
 +++ b/audio/out/ao_avfoundation.m
 @@ -22,9 +22,13 @@
@@ -265,7 +124,7 @@ index c13f601..f583a8b 100644
  #import <AVFoundation/AVFoundation.h>
  #import <Foundation/Foundation.h>
  #import <CoreAudioTypes/CoreAudioTypes.h>
-@@ -38,15 +42,150 @@ @interface AVObserver : NSObject {
+@@ -42,15 +46,154 @@ @interface AVObserver : NSObject {
  - (void)handleRestartNotification:(NSNotification*)notification;
  @end
  
@@ -331,7 +190,9 @@ index c13f601..f583a8b 100644
 +    bool avp_playing;            // desired transport state
 +    bool avp_rate_applied;       // rate 1 has been handed to AVPlayer
 +    bool avp_start_seeked;       // seek-to-start workaround already tried
-+    bool avp_eof;
++    bool avp_eof;                // mpv has no more audio; the fed rest plays out
++    int64_t avp_drain_pos;       // playhead at the last progress seen after EOF
++    int64_t avp_drain_time;      // mp_time_ns() of that progress
 +    bool avp_loader_asked;       // the current item's loader has been called
 +    int64_t avp_start_deadline;  // mp_time_ns() deadline; -1 = healthy
 +    int64_t avp_primed_pts;      // es_pts at the last observed priming progress
@@ -399,6 +260,8 @@ index c13f601..f583a8b 100644
 +// several seconds before the transport engages, and capping it at the
 +// steady-state lead deadlocks the start against a frozen playhead.
 +#define AVP_START_LEAD_NS(p) (2 * (p)->avp_lead_ns)
++// A playhead still for this long after EOF has played all it is going to.
++#define AVP_DRAIN_STALL_NS MP_TIME_MS_TO_NS(200)
 +// Minimum priming before the transport is started.
 +#define AVP_START_MIN_NS    MP_TIME_S_TO_NS(1)
 +// Deadline for the playhead to move once the rate is applied.
@@ -416,7 +279,7 @@ index c13f601..f583a8b 100644
  static int64_t CMTimeGetNanoseconds(CMTime time)
  {
      time = CMTimeConvertScale(time, 1000000000, kCMTimeRoundingMethod_Default);
-@@ -58,12 +197,612 @@ static CMTime CMTimeFromNanoseconds(int64_t time)
+@@ -62,12 +205,640 @@ static CMTime CMTimeFromNanoseconds(int64_t time)
      return CMTimeMake(time, 1000000000);
  }
  
@@ -607,8 +470,10 @@ index c13f601..f583a8b 100644
 +    int real_sample_count = ao_read_data(ao, data, request_sample_count,
 +        written_ns - cur_time_av + cur_time_mp + time_delta, &eof, false, true);
 +    if (eof) {
++        // Streaming goes on until the fed audio has played (avp_drain), so
++        // a pause in these last seconds still reaches the player.
 +        p->avp_eof = true;
-+        ao_stop_streaming(ao);
++        p->avp_drain_pos = -1;
 +    }
 +    if (real_sample_count == 0)
 +        return false;
@@ -804,6 +669,31 @@ index c13f601..f583a8b 100644
 +    spdif_reload(ao);
 +}
 +
++// After EOF the player still holds up to a feed lead of audio. Report the end
++// once the playhead has reached the end of what was fed, or has stopped short
++// of it: the resource never ends, so the player may keep the last frames back.
++static void avp_drain(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++
++    if (!p->avp_eof || !p->avp_playing)
++        return;
++    int64_t now = mp_time_ns();
++    int64_t cur = avp_current_time_ns(ao);
++    if (cur != p->avp_drain_pos) {
++        p->avp_drain_pos = cur;
++        p->avp_drain_time = now;
++    }
++    // A playhead that has not started yet is avp_update_transport()'s business.
++    bool stalled = p->avp_start_deadline < 0 &&
++                   now - p->avp_drain_time >= AVP_DRAIN_STALL_NS;
++    if (cur < p->es_pts && !stalled)
++        return;
++    MP_VERBOSE(ao, "drained at %.3fs of %.3fs fed\n", cur / 1e9, p->es_pts / 1e9);
++    avp_timer_idle(p);
++    ao_driver_drained(ao);
++}
++
 +// Main driver for the compressed sink; runs on p->queue (timer tick or a
 +// new loading request).
 +static void feed_avp(struct ao *ao)
@@ -874,6 +764,7 @@ index c13f601..f583a8b 100644
 +    avp_anchor_clock(ao);
 +    avp_serve_requests(ao);
 +    avp_update_transport(ao);
++    avp_drain(ao);
 +}
 +
 +// Build a fresh asset/item pair. An elementary stream cannot signal
@@ -1029,7 +920,7 @@ index c13f601..f583a8b 100644
      CMBlockBufferRef block_buffer = NULL;
      CMSampleBufferRef sample_buffer = NULL;
      OSStatus err;
-@@ -80,6 +819,7 @@ static void feed(struct ao *ao)
+@@ -84,6 +855,7 @@ static void feed(struct ao *ao)
      int real_sample_count = ao_read_data(ao, data, request_sample_count, end_time_av - cur_time_av + cur_time_mp + time_delta, &eof, false, true);
      if (eof) {
          [p->renderer stopRequestingMediaData];
@@ -1037,7 +928,7 @@ index c13f601..f583a8b 100644
          ao_stop_streaming(ao);
      }
      if (real_sample_count == 0) {
-@@ -144,34 +884,131 @@ static void start(struct ao *ao)
+@@ -148,34 +920,134 @@ static void start(struct ao *ao)
  {
      struct priv *p = ao->priv;
  
@@ -1049,6 +940,8 @@ index c13f601..f583a8b 100644
 +    if (p->spdif) {
 +        void (^start_block)(void) = ^{
 +            p->avp_playing = true;
++            // More audio after an EOF that was not followed by a reset.
++            p->avp_eof = false;
 +            if (!p->item)
 +                avp_create_item(ao);
 +            else if (p->avp_rate_applied)
@@ -1128,6 +1021,7 @@ index c13f601..f583a8b 100644
 +    if (p->spdif) {
 +        void (^pause_block)(void) = ^{
 +            p->avp_playing = !paused;
++            p->avp_drain_pos = -1; // the pause is not a stall
 +            if (paused) {
 +                avp_timer_idle(p);
 +                [p->player setRate:0];
@@ -1180,7 +1074,7 @@ index c13f601..f583a8b 100644
      return true;
  }
  
-@@ -179,6 +1016,34 @@ static int control(struct ao *ao, enum aocontrol cmd, void *arg)
+@@ -183,6 +1055,34 @@ static int control(struct ao *ao, enum aocontrol cmd, void *arg)
  {
      struct priv *p = ao->priv;
  
@@ -1215,20 +1109,17 @@ index c13f601..f583a8b 100644
      switch (cmd) {
      case AOCONTROL_GET_MUTE:
          *(bool*)arg = [p->renderer isMuted];
-@@ -206,12 +1071,92 @@ - (instancetype)initWithAO:(struct ao*)_ao {
+@@ -210,12 +1110,92 @@ - (instancetype)initWithAO:(struct ao*)_ao {
      return self;
  }
  - (void)handleRestartNotification:(NSNotification*)notification {
--    // Use NSString -UTF8String (portable) instead of cfstr_get_cstr, whose
--    // implementation (osdep/utils-mac.c) is only built on macOS (Cocoa).
 +    struct priv *p = ao->priv;
-+    char *name = cfstr_get_cstr((CFStringRef)notification.name);
+     // Use NSString -UTF8String (portable) instead of cfstr_get_cstr, whose
+     // implementation (osdep/utils-mac.c) is only built on macOS (Cocoa).
      MP_WARN(ao, "restarting due to system notification; this will cause desync\n");
--    MP_VERBOSE(ao, "notification name: %s\n", notification.name.UTF8String);
+     MP_VERBOSE(ao, "notification name: %s\n", notification.name.UTF8String);
 -    stop(ao);
 -    start(ao);
-+    MP_VERBOSE(ao, "notification name: %s\n", name);
-+    talloc_free(name);
 +    // Start again only a sink the core has running. One it paused, or that
 +    // reached EOF, has nothing to read: feed() would enqueue nothing, so the
 +    // renderer would stay ready and call it again at once, spinning a core
@@ -1313,7 +1204,7 @@ index c13f601..f583a8b 100644
  }
  @end
  
-@@ -219,16 +1164,118 @@ static int init(struct ao *ao)
+@@ -223,20 +1203,124 @@ static int init(struct ao *ao)
  {
      struct priv *p = ao->priv;
      AudioChannelLayout *layout = NULL;
@@ -1328,8 +1219,11 @@ index c13f601..f583a8b 100644
      AVAudioSession *instance = AVAudioSession.sharedInstance;
 -    NSInteger maxChannels = instance.maximumOutputNumberOfChannels;
 -    NSInteger prefChannels = MIN(maxChannels, ao->channels.num);
-     [instance setCategory:AVAudioSessionCategoryPlayback error:nil];
-     [instance setMode:AVAudioSessionModeMoviePlayback error:nil];
+     // A session the host configured keeps its category, policy and mode.
+     if (!host_owns_session(instance)) {
+         [instance setCategory:AVAudioSessionCategoryPlayback error:nil];
+         [instance setMode:AVAudioSessionModeMoviePlayback error:nil];
+     }
 +#if HAVE_MACOS_12_FEATURES
 +    if (@available(tvOS 15.0, iOS 15.0, *)) {
 +        if (spdif || ao->channels.num > 2)
@@ -1347,8 +1241,8 @@ index c13f601..f583a8b 100644
 +        NSInteger prefChannels = MIN(maxChannels, ao->channels.num);
 +        [instance setPreferredOutputNumberOfChannels:prefChannels error:nil];
 +    }
-+#endif
-+
+ #endif
+ 
 +    if ((p->queue = dispatch_queue_create(
 +        "avfoundation event",
 +        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0)
@@ -1385,7 +1279,7 @@ index c13f601..f583a8b 100644
 +            MP_FATAL(ao, "avfoundation only supports AC3 and EAC3 passthrough\n");
 +#if HAVE_COREAUDIO
 +            MP_FATAL(ao, "please use coreaudio_exclusive instead\n");
- #endif
++#endif
 +            goto error;
 +        }
 +        p->spdif = true;
@@ -1417,6 +1311,8 @@ index c13f601..f583a8b 100644
 +        dispatch_resume(p->avp_timer);
 +
 +        p->avp_lead_ns = (int64_t)(p->opt_compressed_lead * 1e9);
++        // up to that lead is fed and not played yet when mpv runs out
++        ao->driver_drains = true;
 +
 +        // 100ms of IEC data per pull plus room for carried-over bursts
 +        p->stash_size = (ao->samplerate / 10) * af_fmt_to_bytes(ao->format) *
@@ -1432,10 +1328,11 @@ index c13f601..f583a8b 100644
 +
 +        return CONTROL_OK;
 +    }
- 
++
      if ((p->renderer = [[AVSampleBufferAudioRenderer alloc] init]) == nil) {
          MP_FATAL(ao, "failed to create audio renderer\n");
-@@ -240,21 +1287,41 @@ static int init(struct ao *ao)
+         MP_VERBOSE(ao, "AVSampleBufferAudioRenderer failed to initialize\n");
+@@ -247,21 +1331,41 @@ static int init(struct ao *ao)
          MP_VERBOSE(ao, "AVSampleBufferRenderSynchronizer failed to initialize\n");
          goto error;
      }
@@ -1487,7 +1384,7 @@ index c13f601..f583a8b 100644
  
      [p->synchronizer addRenderer:p->renderer];
  #if HAVE_MACOS_11_3_FEATURES
-@@ -263,14 +1330,6 @@ static int init(struct ao *ao)
+@@ -270,14 +1374,6 @@ static int init(struct ao *ao)
      }
  #endif
  
@@ -1502,7 +1399,7 @@ index c13f601..f583a8b 100644
      // AVSampleBufferAudioRenderer only supports interleaved formats
      ao->format = af_fmt_from_planar(ao->format);
      if (af_fmt_is_planar(ao->format)) {
-@@ -317,6 +1376,23 @@ static int init(struct ao *ao)
+@@ -324,6 +1420,23 @@ static int init(struct ao *ao)
  
  error:
      talloc_free(layout);
@@ -1526,7 +1423,7 @@ index c13f601..f583a8b 100644
      if (p->renderer) [p->renderer release];
      if (p->synchronizer) [p->synchronizer release];
      if (p->queue) dispatch_release(p->queue);
-@@ -338,13 +1414,40 @@ static void uninit(struct ao *ao)
+@@ -348,13 +1461,40 @@ static void uninit(struct ao *ao)
  
      stop(ao);
  
@@ -1572,8 +1469,8 @@ index c13f601..f583a8b 100644
 +    }
  
  #if TARGET_OS_IPHONE
-     [AVAudioSession.sharedInstance setActive:NO
-@@ -357,7 +1460,7 @@ static void uninit(struct ao *ao)
+     // The host deactivates its own session when it is done with it.
+@@ -370,7 +1510,7 @@ static void uninit(struct ao *ao)
  #define OPT_BASE_STRUCT struct priv
  
  const struct ao_driver audio_out_avfoundation = {
@@ -1582,13 +1479,9 @@ index c13f601..f583a8b 100644
      .name           = "avfoundation",
      .uninit         = uninit,
      .init           = init,
-@@ -365,8 +1468,25 @@ static void uninit(struct ao *ao)
-     .reset          = stop,
-     .start          = start,
-     .set_pause      = set_pause,
--#if !TARGET_OS_IPHONE
+@@ -382,4 +1522,23 @@ static void uninit(struct ao *ao)
      .list_devs      = ca_get_device_list,
--#endif
+ #endif
      .priv_size      = sizeof(struct priv),
 +    .priv_defaults  = &(const struct priv){
 +        .opt_accept_compressed = true,
@@ -1610,344 +1503,23 @@ index c13f601..f583a8b 100644
 +    },
 +    .options_prefix = "ao-avfoundation",
  };
-diff --git a/audio/out/ao_coreaudio.c b/audio/out/ao_coreaudio.c
-index 4b4bf1d..cbc2b78 100644
---- a/audio/out/ao_coreaudio.c
-+++ b/audio/out/ao_coreaudio.c
-@@ -136,11 +136,12 @@ static int control(struct ao *ao, enum aocontrol cmd, void *arg)
-     return CONTROL_UNKNOWN;
- }
- 
--static bool init_audiounit(struct ao *ao, AudioStreamBasicDescription asbd, AudioChannelLayout *layout, size_t layout_size);
-+static bool init_audiounit(struct ao *ao, AudioStreamBasicDescription asbd);
- static void init_physical_format(struct ao *ao);
- static void reinit_latency(struct ao *ao);
- static bool register_hotplug_cb(struct ao *ao);
- static void unregister_hotplug_cb(struct ao *ao);
-+static void uninit(struct ao *ao);
- 
- static bool reinit_device(struct ao *ao) {
-     struct priv *p = ao->priv;
-@@ -167,9 +168,6 @@ static int init(struct ao *ao)
-     if (!reinit_device(ao))
-         goto coreaudio_error;
- 
--    if (!register_hotplug_cb(ao))
--        goto coreaudio_error;
--
-     if (p->change_physical_format)
-         init_physical_format(ao);
- 
-@@ -178,13 +176,10 @@ static int init(struct ao *ao)
- 
-     AudioStreamBasicDescription asbd;
-     ca_fill_asbd(ao, &asbd);
--    size_t layout_size;
--    AudioChannelLayout *layout = ca_get_acl(ao, &layout_size);
--
--    bool r = init_audiounit(ao, asbd, layout, layout_size);
--    talloc_free(layout);
-+    if (!init_audiounit(ao, asbd))
-+        goto coreaudio_error;
- 
--    if (!r)
-+    if (!register_hotplug_cb(ao))
-         goto coreaudio_error;
- 
-     reinit_latency(ao);
-@@ -196,6 +191,7 @@ static int init(struct ao *ao)
-     return CONTROL_OK;
- 
- coreaudio_error:
-+    uninit(ao);
-     return CONTROL_ERROR;
- }
- 
-@@ -277,7 +273,68 @@ coreaudio_error:
-     talloc_free(tmp);
- }
- 
--static bool init_audiounit(struct ao *ao, AudioStreamBasicDescription asbd, AudioChannelLayout *layout, size_t layout_size)
-+// kAudioOutputUnitProperty_ChannelMap is an array of SInt32, one per channel
-+// on the device side of the unit, each naming the client channel that feeds
-+// it (-1 for none). Setting it is what keeps channel order right on a device
-+// whose speakers were remapped in Audio MIDI Setup (mpv-player/mpv#15584).
-+// Upstream passes an AudioChannelLayout as the map instead; macOS 27 rejects
-+// that blob with paramErr for planar and mono formats, which fails the whole
-+// AO (mpv-player/mpv#18384).
-+//
-+// A map is only built when the device side carries exactly the client's
-+// speakers in some order. Anything else, and a map the OS still refuses,
-+// keeps the unit's default mapping: losing the remap on such a device is
-+// better than losing this AO.
-+static void set_channel_map(struct ao *ao)
-+{
-+    struct priv *p = ao->priv;
-+    OSStatus err;
-+
-+    AudioStreamBasicDescription dev_asbd;
-+    uint32_t size = sizeof(dev_asbd);
-+    err = AudioUnitGetProperty(p->audio_unit, kAudioUnitProperty_StreamFormat,
-+                               kAudioUnitScope_Output, 0, &dev_asbd, &size);
-+    if (!CHECK_CA_WARN("unable to get the device format of the audio unit"))
-+        return;
-+
-+    int num = dev_asbd.mChannelsPerFrame;
-+    if (num != ao->channels.num) {
-+        MP_VERBOSE(ao, "device side has %d channels, client %d: default channel map\n",
-+                   num, ao->channels.num);
-+        return;
-+    }
-+
-+    struct mp_chmap dev_map;
-+    ca_get_active_chmap(ao, p->device, num, &dev_map);
-+
-+    // Each client channel feeds one device channel, so unlabeled (NA)
-+    // speakers pair up in order instead of all reading the first one.
-+    SInt32 map[MP_NUM_CHANNELS];
-+    bool used[MP_NUM_CHANNELS] = {0};
-+    for (int n = 0; n < num; n++) {
-+        map[n] = -1;
-+        for (int i = 0; i < num; i++) {
-+            if (!used[i] && ao->channels.speaker[i] == dev_map.speaker[n]) {
-+                map[n] = i;
-+                used[i] = true;
-+                break;
-+            }
-+        }
-+        if (map[n] < 0) {
-+            MP_VERBOSE(ao, "device layout %s is not a reordering of %s: default channel map\n",
-+                       mp_chmap_to_str(&dev_map), mp_chmap_to_str(&ao->channels));
-+            return;
-+        }
-+    }
-+
-+    err = AudioUnitSetProperty(p->audio_unit, kAudioOutputUnitProperty_ChannelMap,
-+                               kAudioUnitScope_Global, 0, map, num * sizeof(map[0]));
-+    if (CHECK_CA_WARN("unable to set the channel map on the audio unit"))
-+        MP_VERBOSE(ao, "channel map %s -> device %s\n", mp_chmap_to_str(&ao->channels),
-+                   mp_chmap_to_str(&dev_map));
-+}
-+
-+static bool init_audiounit(struct ao *ao, AudioStreamBasicDescription asbd)
- {
-     OSStatus err;
-     uint32_t size;
-@@ -321,12 +378,7 @@ static bool init_audiounit(struct ao *ao, AudioStreamBasicDescription asbd, Audi
-     CHECK_CA_ERROR_L(coreaudio_error_audiounit,
-                      "can't link audio unit to selected device");
- 
--    err = AudioUnitSetProperty(p->audio_unit,
--                               kAudioOutputUnitProperty_ChannelMap,
--                               kAudioUnitScope_Global, 0, layout, layout_size);
--
--    CHECK_CA_ERROR_L(coreaudio_error_audiounit,
--                     "unable to set the input channel layout on the audio unit");
-+    set_channel_map(ao);
- 
-     AURenderCallbackStruct render_cb = (AURenderCallbackStruct) {
-         .inputProc       = render_cb_lpcm,
-@@ -436,14 +488,18 @@ static void uninit(struct ao *ao)
- {
-     struct priv *p = ao->priv;
- 
--    dispatch_sync(p->queue, ^{
--        cancel_and_release_idle_work(p);
--    });
--    dispatch_release(p->queue);
-+    if (p->queue) {
-+        dispatch_sync(p->queue, ^{
-+            cancel_and_release_idle_work(p);
-+        });
-+        dispatch_release(p->queue);
-+    }
- 
--    AudioOutputUnitStop(p->audio_unit);
--    AudioUnitUninitialize(p->audio_unit);
--    AudioComponentInstanceDispose(p->audio_unit);
-+    if (p->audio_unit) {
-+        AudioOutputUnitStop(p->audio_unit);
-+        AudioUnitUninitialize(p->audio_unit);
-+        AudioComponentInstanceDispose(p->audio_unit);
-+    }
- 
-     if (p->original_asbd.mFormatID) {
-         OSStatus err = CA_SET(p->original_asbd_stream,
-diff --git a/audio/out/ao_coreaudio_chmap.c b/audio/out/ao_coreaudio_chmap.c
-index b926d6b..8ecd9d9 100644
---- a/audio/out/ao_coreaudio_chmap.c
-+++ b/audio/out/ao_coreaudio_chmap.c
-@@ -195,7 +195,7 @@ AudioChannelLabel mp_speaker_id_to_ca_label(int speaker_id)
-     return -1; // kAudioChannelLabel_Unknown
- }
- 
--#if HAVE_COREAUDIO || HAVE_AVFOUNDATION
-+#if HAVE_COREAUDIO || HAVE_AUDIOUNIT || HAVE_AVFOUNDATION
- void ca_log_layout(struct ao *ao, int l, AudioChannelLayout *layout)
- {
-     if (!mp_msg_test(ao->log, l))
-@@ -405,10 +405,9 @@ coreaudio_error:
-     return false;
- }
- 
--#if !TARGET_OS_IPHONE
--// Device-querying helpers below use the CoreAudio HAL (AudioObject*/
--// AudioDeviceID), which is macOS-only. iOS/tvOS have a single fixed output and
--// no device selection, so these are not needed (and not even available there).
-+#endif
-+
-+#if HAVE_COREAUDIO
- static AudioChannelLayout* ca_query_layout(struct ao *ao,
-                                            AudioDeviceID device,
-                                            void *talloc_ctx)
-@@ -536,5 +535,4 @@ void ca_get_active_chmap(struct ao *ao, AudioDeviceID device, int channel_count,
-     MP_WARN(ao, "mismatching channels - falling back to %s\n",
-             mp_chmap_to_str(out_map));
- }
--#endif // device HAL (!TARGET_OS_IPHONE)
- #endif
-diff --git a/audio/out/ao_coreaudio_chmap.h b/audio/out/ao_coreaudio_chmap.h
-index fe42095..fab07ae 100644
---- a/audio/out/ao_coreaudio_chmap.h
-+++ b/audio/out/ao_coreaudio_chmap.h
-@@ -19,7 +19,6 @@
- #define MPV_COREAUDIO_CHMAP_H
- 
- #include "config.h"
--#include <TargetConditionals.h>
- #include <AudioToolbox/AudioToolbox.h>
- 
- struct mp_chmap;
-@@ -27,15 +26,16 @@ struct mp_chmap;
- int ca_label_to_mp_speaker_id(AudioChannelLabel label);
- AudioChannelLabel mp_speaker_id_to_ca_label(int speaker_id);
- 
--#if HAVE_COREAUDIO || HAVE_AVFOUNDATION
-+#if HAVE_COREAUDIO || HAVE_AUDIOUNIT || HAVE_AVFOUNDATION
- AudioChannelLayout *ca_find_standard_layout(void *talloc_ctx, AudioChannelLayout *l);
- AudioChannelLayout *ca_get_acl(struct ao *ao, size_t *out_layout_size);
- void ca_log_layout(struct ao *ao, int l, AudioChannelLayout *layout);
--#if !TARGET_OS_IPHONE
-+#endif
-+
-+#if HAVE_COREAUDIO
- bool ca_init_chmap(struct ao *ao, AudioDeviceID device);
- void ca_get_active_chmap(struct ao *ao, AudioDeviceID device, int channel_count,
-                          struct mp_chmap *out_map);
- #endif
--#endif
- 
- #endif
-diff --git a/audio/out/ao_coreaudio_properties.c b/audio/out/ao_coreaudio_properties.c
-index 5d92b58..1786602 100644
---- a/audio/out/ao_coreaudio_properties.c
-+++ b/audio/out/ao_coreaudio_properties.c
-@@ -19,11 +19,6 @@
-  * Abstractions on the CoreAudio API to make property setting/getting suck less
- */
- 
--#include <TargetConditionals.h>
--// The whole file is CoreAudio HAL (AudioObject* property access), macOS-only.
--// iOS/tvOS have no device-property API; the avfoundation AO there doesn't use it.
--#if !TARGET_OS_IPHONE
--
- #include "audio/out/ao_coreaudio_properties.h"
- #include "audio/out/ao_coreaudio_utils.h"
- #include "mpv_talloc.h"
-@@ -106,5 +101,3 @@ Boolean ca_settable(AudioObjectID id, ca_scope scope, ca_sel selector,
- 
-     return AudioObjectIsPropertySettable(id, &p_addr, data);
- }
--
--#endif // !TARGET_OS_IPHONE
-diff --git a/audio/out/ao_coreaudio_utils.c b/audio/out/ao_coreaudio_utils.c
-index b77ea1e..0b321c1 100644
---- a/audio/out/ao_coreaudio_utils.c
-+++ b/audio/out/ao_coreaudio_utils.c
-@@ -28,14 +28,14 @@
- #include "audio/format.h"
- #include "osdep/mac/compat.h"
- 
--#if (HAVE_COREAUDIO || HAVE_AVFOUNDATION) && !TARGET_OS_IPHONE
-+#if HAVE_COREAUDIO
- #include "audio/out/ao_coreaudio_properties.h"
- #include <CoreAudio/HostTime.h>
- #else
- #include <mach/mach_time.h>
- #endif
- 
--#if (HAVE_COREAUDIO || HAVE_AVFOUNDATION) && !TARGET_OS_IPHONE
-+#if HAVE_COREAUDIO
- static bool ca_is_output_device(struct ao *ao, AudioDeviceID dev)
- {
-     size_t n_buffers;
-@@ -80,7 +80,13 @@ void ca_get_device_list(struct ao *ao, struct ao_device_list *list)
- coreaudio_error:
-     return;
- }
-+#else
-+void ca_get_device_list(struct ao *ao, struct ao_device_list *list)
-+{
-+}
-+#endif
- 
-+#if HAVE_COREAUDIO
- OSStatus ca_select_device(struct ao *ao, char* name, AudioDeviceID *device)
- {
-     OSStatus err = noErr;
-@@ -300,7 +306,7 @@ int64_t ca_frames_to_ns(struct ao *ao, uint32_t frames)
- 
- int64_t ca_get_latency(const AudioTimeStamp *ts)
- {
--#if (HAVE_COREAUDIO || HAVE_AVFOUNDATION) && !TARGET_OS_IPHONE
-+#if HAVE_COREAUDIO
-     uint64_t out = AudioConvertHostTimeToNanos(ts->mHostTime);
-     uint64_t now = AudioConvertHostTimeToNanos(AudioGetCurrentHostTime());
- 
-@@ -323,7 +329,7 @@ int64_t ca_get_latency(const AudioTimeStamp *ts)
- #endif
- }
- 
--#if (HAVE_COREAUDIO || HAVE_AVFOUNDATION) && !TARGET_OS_IPHONE
-+#if HAVE_COREAUDIO
- bool ca_stream_supports_compressed(struct ao *ao, AudioStreamID stream)
- {
-     AudioStreamRangedDescription *formats = NULL;
-diff --git a/audio/out/ao_coreaudio_utils.h b/audio/out/ao_coreaudio_utils.h
-index 7776ab8..6df8005 100644
---- a/audio/out/ao_coreaudio_utils.h
-+++ b/audio/out/ao_coreaudio_utils.h
-@@ -19,7 +19,6 @@
- #ifndef MPV_COREAUDIO_UTILS_H
- #define MPV_COREAUDIO_UTILS_H
- 
--#include <TargetConditionals.h>
- #include <AudioToolbox/AudioToolbox.h>
- #include <inttypes.h>
- #include <stdbool.h>
-@@ -54,7 +53,7 @@ bool check_ca_st(struct ao *ao, int level, OSStatus code, const char *message);
-     } while (0)
- 
- void ca_get_device_list(struct ao *ao, struct ao_device_list *list);
--#if (HAVE_COREAUDIO || HAVE_AVFOUNDATION) && !TARGET_OS_IPHONE
-+#if HAVE_COREAUDIO
- OSStatus ca_select_device(struct ao *ao, char* name, AudioDeviceID *device);
- #endif
- 
-@@ -72,7 +71,7 @@ bool ca_asbd_is_better(AudioStreamBasicDescription *req,
- int64_t ca_frames_to_ns(struct ao *ao, uint32_t frames);
- int64_t ca_get_latency(const AudioTimeStamp *ts);
- 
--#if (HAVE_COREAUDIO || HAVE_AVFOUNDATION) && !TARGET_OS_IPHONE
-+#if HAVE_COREAUDIO
- bool ca_stream_supports_compressed(struct ao *ao, AudioStreamID stream);
- OSStatus ca_lock_device(AudioDeviceID device, pid_t *pid);
- OSStatus ca_unlock_device(AudioDeviceID device, pid_t *pid);
 diff --git a/audio/out/buffer.c b/audio/out/buffer.c
-index 277b524..33786ea 100644
+index 3e80b2b..5eeec28 100644
 --- a/audio/out/buffer.c
 +++ b/audio/out/buffer.c
-@@ -227,6 +227,21 @@ int ao_read_data(struct ao *ao, void **data, int samples, int64_t out_time_ns, b
+@@ -186,7 +186,10 @@ static int ao_read_data_locked(struct ao *ao, void **data, int samples,
+     if (pos > 0)
+         p->end_time_ns = out_time_ns;
+ 
+-    if (pos < samples && p->playing && !p->paused) {
++    // A driver that drains still has the audio it read before EOF to play.
++    if (pos < samples && p->playing && !p->paused &&
++        !(*eof && ao->driver_drains))
++    {
+         p->playing = false;
+         ao->wakeup_cb(ao->wakeup_ctx);
+         // For ao_drain().
+@@ -227,6 +230,21 @@ int ao_read_data(struct ao *ao, void **data, int samples, int64_t out_time_ns, b
      return pos;
  }
  
@@ -1969,11 +1541,55 @@ index 277b524..33786ea 100644
  // Same as ao_read_data(), but convert data according to *fmt.
  // fmt->src_fmt and fmt->channels must be the same as the AO parameters.
  int ao_read_data_converted(struct ao *ao, struct ao_convert_fmt *fmt,
+@@ -318,6 +336,24 @@ double ao_get_delay(struct ao *ao)
+ }
+ 
+ // Fully stop playback; clear buffers, including queue.
++// For a pull AO with driver_drains set: everything read before EOF has been
++// played. Ends streaming as ao_stop_streaming() does, and the playing state
++// the read at EOF left on.
++void ao_driver_drained(struct ao *ao)
++{
++    struct buffer_state *p = ao->buffer_state;
++
++    mp_mutex_lock(&p->lock);
++    p->streaming = false;
++    if (p->playing && !p->paused) {
++        p->playing = false;
++        ao->wakeup_cb(ao->wakeup_ctx);
++        // For ao_drain().
++        mp_cond_broadcast(&p->wakeup);
++    }
++    mp_mutex_unlock(&p->lock);
++}
++
+ void ao_reset(struct ao *ao)
+ {
+     struct buffer_state *p = ao->buffer_state;
+@@ -392,7 +428,8 @@ void ao_set_paused(struct ao *ao, bool paused, bool eof)
+ 
+     // If we are going to pause on eof and ao is still playing,
+     // be sure to drain the ao first for gapless.
+-    if (eof && paused && ao_is_playing(ao))
++    // A driver that drains holds seconds of it, and can pause them.
++    if (eof && paused && !ao->driver_drains && ao_is_playing(ao))
+         ao_drain(ao);
+ 
+     mp_mutex_lock(&p->lock);
 diff --git a/audio/out/internal.h b/audio/out/internal.h
-index 85fa777..bca1318 100644
+index 85fa777..1322d28 100644
 --- a/audio/out/internal.h
 +++ b/audio/out/internal.h
-@@ -61,7 +61,8 @@ struct ao {
+@@ -46,6 +46,8 @@ struct ao {
+     struct mp_log *log; // Using e.g. "[ao/coreaudio]" as prefix
+     int init_flags; // AO_INIT_* flags
+     bool stream_silence;        // if audio inactive, just play silence
++    bool driver_drains;         // pull AO holding audio it has read: stays
++                                // playing at EOF until ao_driver_drained()
+ 
+     // The device as selected by the user, usually using ao_device_desc.name
+     // from an entry from the list returned by driver->list_devices. If the
+@@ -61,7 +63,8 @@ struct ao {
      // Used during init: if init fails, redirect to this ao
      char *redirect;
  
@@ -1983,7 +1599,7 @@ index 85fa777..bca1318 100644
      atomic_uint events_;
  
      // Float gain multiplicator
-@@ -202,6 +203,13 @@ struct ao_driver {
+@@ -202,6 +205,13 @@ struct ao_driver {
  
  int ao_read_data(struct ao *ao, void **data, int samples, int64_t out_time_ns, bool *eof, bool pad_silence, bool blocking);
  
@@ -1997,26 +1613,18 @@ index 85fa777..bca1318 100644
  bool ao_chmap_sel_adjust(struct ao *ao, const struct mp_chmap_sel *s,
                           struct mp_chmap *map);
  bool ao_chmap_sel_adjust2(struct ao *ao, const struct mp_chmap_sel *s,
-diff --git a/meson.build b/meson.build
-index 56cb290..ef254a4 100644
---- a/meson.build
-+++ b/meson.build
-@@ -846,8 +846,8 @@ if features['audiounit'] or features['coreaudio'] or features['avfoundation']
-                      'audio/out/ao_coreaudio_utils.c')
- endif
+@@ -234,5 +244,6 @@ int ao_read_data_converted(struct ao *ao, struct ao_convert_fmt *fmt,
+                            void **data, int samples, int64_t out_time_ns);
  
--if features['avfoundation']
--    sources += files('audio/out/ao_coreaudio_properties.c')
-+if not features['cocoa'] and (features['audiounit'] or features['avfoundation'])
-+    sources += files('osdep/utils-mac.c')
- endif
+ void ao_stop_streaming(struct ao *ao);
++void ao_driver_drained(struct ao *ao);
  
- jack_opt = get_option('jack').require(
+ #endif
 diff --git a/player/audio.c b/player/audio.c
-index b3e975d..e581066 100644
+index 553873b..4ff815a 100644
 --- a/player/audio.c
 +++ b/player/audio.c
-@@ -355,6 +355,17 @@ static void ao_chain_set_ao(struct ao_chain *ao_c, struct ao *ao)
+@@ -357,6 +357,17 @@ static void ao_chain_set_ao(struct ao_chain *ao_c, struct ao *ao)
      mp_filter_wakeup(ao_c->ao_filter);
  }
  
@@ -2034,7 +1642,7 @@ index b3e975d..e581066 100644
  static int reinit_audio_filters_and_output(struct MPContext *mpctx)
  {
      struct MPOpts *opts = mpctx->opts;
-@@ -467,11 +478,7 @@ static int reinit_audio_filters_and_output(struct MPContext *mpctx)
+@@ -469,11 +480,7 @@ static int reinit_audio_filters_and_output(struct MPContext *mpctx)
      if (!mpctx->ao) {
          // If spdif was used, try to fallback to PCM.
          if (spdif_fallback && ao_c->track && ao_c->track->dec) {
@@ -2047,7 +1655,7 @@ index b3e975d..e581066 100644
                  goto init_error;
              reset_audio_state(mpctx);
              mp_output_chain_reset_harder(ao_c->filter);
-@@ -776,6 +783,11 @@ void reload_audio_output(struct MPContext *mpctx)
+@@ -798,6 +805,11 @@ void reload_audio_output(struct MPContext *mpctx)
      if (ao_c) {
          reset_audio_state(mpctx);
          mp_output_chain_reset_harder(ao_c->filter);
@@ -2059,7 +1667,7 @@ index b3e975d..e581066 100644
      }
  
      // Whether we can use spdif might have changed. If we failed to use spdif
-@@ -866,12 +878,45 @@ void audio_start_ao(struct MPContext *mpctx)
+@@ -888,12 +900,45 @@ void audio_start_ao(struct MPContext *mpctx)
      mp_wakeup_core(mpctx);
  }
  
