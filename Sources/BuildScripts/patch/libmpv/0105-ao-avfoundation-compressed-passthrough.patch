@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Khan <khan.schroderturner@gmail.com>
-Date: Wed, 23 Dec 2026 10:17:51 -0600
+Date: Thu, 24 Dec 2026 01:28:02 -0600
 Subject: [PATCH] ao_avfoundation: pass AC-3 and E-AC-3 through to AVPlayer
 
 Decoded audio loses Dolby Atmos: the objects of an E-AC-3 JOC stream only
@@ -17,6 +17,11 @@ The player holds seconds of audio it has not played yet
 until that has played, and a pause there reaches the player
 (driver_drains, ao_driver_drained).
 
+On iOS and tvOS a device that connects, or a reset of the media services,
+reopens the output where playback is. The media server rebuilds its audio
+path on a connection and waits for its reader, which waits for bytes that
+are only fed as the playhead moves, so it hung until its watchdog killed it.
+
 Ported from edde746/mpv-build (GPL-3.0), the sink Plezy ships, without
 its macOS ao_coreaudio changes.
 ---
@@ -24,11 +29,11 @@ its macOS ao_coreaudio changes.
  audio/out/ao.c              |    7 +
  audio/out/ao.h              |    4 +
  audio/out/ao_audiounit.m    |    8 +
- audio/out/ao_avfoundation.m | 1241 +++++++++++++++++++++++++++++++++--
+ audio/out/ao_avfoundation.m | 1326 +++++++++++++++++++++++++++++++++--
  audio/out/buffer.c          |   41 +-
  audio/out/internal.h        |   13 +-
  player/audio.c              |   59 +-
- 8 files changed, 1327 insertions(+), 52 deletions(-)
+ 8 files changed, 1412 insertions(+), 52 deletions(-)
 
 diff --git a/audio/decode/ad_spdif.c b/audio/decode/ad_spdif.c
 index 0bce4c6..a237047 100644
@@ -107,7 +112,7 @@ index 9380b34..26bbfb6 100644
  
      AVAudioSessionCategoryOptions options = 0;
 diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
-index c4ddf57..ffc7253 100644
+index c4ddf57..838704b 100644
 --- a/audio/out/ao_avfoundation.m
 +++ b/audio/out/ao_avfoundation.m
 @@ -22,9 +22,13 @@
@@ -124,7 +129,7 @@ index c4ddf57..ffc7253 100644
  #import <AVFoundation/AVFoundation.h>
  #import <Foundation/Foundation.h>
  #import <CoreAudioTypes/CoreAudioTypes.h>
-@@ -42,15 +46,154 @@ @interface AVObserver : NSObject {
+@@ -42,15 +46,166 @@ @interface AVObserver : NSObject {
  - (void)handleRestartNotification:(NSNotification*)notification;
  @end
  
@@ -134,6 +139,9 @@ index c4ddf57..ffc7253 100644
 +    NSMutableArray<AVAssetResourceLoadingRequest *> *requests;
 +}
 +- (instancetype)initWithAO:(struct ao*)_ao;
++#if TARGET_OS_IPHONE
++- (void)handleRouteChange:(NSNotification*)notification;
++#endif
 +- (void)invalidate;
 +@end
 +
@@ -266,6 +274,9 @@ index c4ddf57..ffc7253 100644
 +#define AVP_START_MIN_NS    MP_TIME_S_TO_NS(1)
 +// Deadline for the playhead to move once the rate is applied.
 +#define AVP_START_GRACE_NS  MP_TIME_S_TO_NS(2)
++// How long after a device connected a player that does not start is still put
++// down to the connection: AirPods that dropped out and came back took 9s.
++#define AVP_CONNECT_GRACE_NS MP_TIME_S_TO_NS(20)
 +// History kept behind the loader's read position for offset-0 restarts.
 +#define AVP_ES_HISTORY_BYTES (2 * 1024 * 1024)
 +// Byte budget per second of lead when sizing the ES window: the highest
@@ -276,10 +287,16 @@ index c4ddf57..ffc7253 100644
 +
 +static void feed_avp(struct ao *ao);
 +
++#if TARGET_OS_IPHONE
++// mp_time_ns() until which a connection may still be settling. Outlives the AO:
++// the connection that sets it also replaces the AO.
++static _Atomic int64_t avp_connect_deadline;
++#endif
++
  static int64_t CMTimeGetNanoseconds(CMTime time)
  {
      time = CMTimeConvertScale(time, 1000000000, kCMTimeRoundingMethod_Default);
-@@ -62,12 +205,640 @@ static CMTime CMTimeFromNanoseconds(int64_t time)
+@@ -62,12 +217,675 @@ static CMTime CMTimeFromNanoseconds(int64_t time)
      return CMTimeMake(time, 1000000000);
  }
  
@@ -333,6 +350,24 @@ index c4ddf57..ffc7253 100644
 +    avp_timer_idle(p);
 +    ao_request_pcm_fallback(ao);
 +}
++
++#if TARGET_OS_IPHONE
++// Have the core open this output again and resume where playback is. Fails the
++// pending reads first: a reader left waiting for bytes blocks the media server.
++static void avp_reopen(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++
++    p->spdif_reload_requested = true;
++    avp_timer_idle(p);
++    for (AVAssetResourceLoadingRequest *req in p->loader->requests)
++        [req finishLoadingWithError:
++            [NSError errorWithDomain:NSURLErrorDomain
++                                code:NSURLErrorCancelled userInfo:nil]];
++    [p->loader->requests removeAllObjects];
++    ao_request_reload(ao);
++}
++#endif
 +
 +// Playhead position on the elementary-stream timeline. AVPlayerItem's
 +// currentTime can update in chunks when a custom resource loader backs
@@ -655,7 +690,11 @@ index c4ddf57..ffc7253 100644
 +    }
 +    if (now < p->avp_start_deadline)
 +        return;
-+    if (!p->avp_start_seeked) {
++    bool connecting = false;
++#if TARGET_OS_IPHONE
++    connecting = now < atomic_load(&avp_connect_deadline);
++#endif
++    if (!p->avp_start_seeked || connecting) {
 +        MP_WARN(ao, "playback did not engage; seeking to the stream start\n");
 +        avp_report_unasked_loader(ao, MSGL_WARN);
 +        p->avp_start_seeked = true;
@@ -743,6 +782,19 @@ index c4ddf57..ffc7253 100644
 +               error ? error.localizedDescription.UTF8String : "unknown",
 +               error ? error.domain.UTF8String : "-",
 +               error ? (long)error.code : 0);
++#if TARGET_OS_IPHONE
++        // The media server died under a sink that was playing: the stream is
++        // fine, and every AVFoundation object has to be made again. A reset
++        // before anything played may be the stream's doing, so that falls back.
++        if (error && error.code == AVErrorMediaServicesWereReset &&
++            [error.domain isEqualToString:AVFoundationErrorDomain] &&
++            p->avp_rate_applied && p->avp_start_deadline < 0)
++        {
++            MP_WARN(ao, "media services were reset; reopening passthrough\n");
++            avp_reopen(ao);
++            return;
++        }
++#endif
 +        MP_ERR(ao, "falling back to PCM\n");
 +        spdif_reload(ao);
 +        return;
@@ -920,7 +972,7 @@ index c4ddf57..ffc7253 100644
      CMBlockBufferRef block_buffer = NULL;
      CMSampleBufferRef sample_buffer = NULL;
      OSStatus err;
-@@ -84,6 +855,7 @@ static void feed(struct ao *ao)
+@@ -84,6 +902,7 @@ static void feed(struct ao *ao)
      int real_sample_count = ao_read_data(ao, data, request_sample_count, end_time_av - cur_time_av + cur_time_mp + time_delta, &eof, false, true);
      if (eof) {
          [p->renderer stopRequestingMediaData];
@@ -928,7 +980,7 @@ index c4ddf57..ffc7253 100644
          ao_stop_streaming(ao);
      }
      if (real_sample_count == 0) {
-@@ -148,34 +920,134 @@ static void start(struct ao *ao)
+@@ -148,34 +967,134 @@ static void start(struct ao *ao)
  {
      struct priv *p = ao->priv;
  
@@ -1074,7 +1126,7 @@ index c4ddf57..ffc7253 100644
      return true;
  }
  
-@@ -183,6 +1055,34 @@ static int control(struct ao *ao, enum aocontrol cmd, void *arg)
+@@ -183,6 +1102,34 @@ static int control(struct ao *ao, enum aocontrol cmd, void *arg)
  {
      struct priv *p = ao->priv;
  
@@ -1109,7 +1161,7 @@ index c4ddf57..ffc7253 100644
      switch (cmd) {
      case AOCONTROL_GET_MUTE:
          *(bool*)arg = [p->renderer isMuted];
-@@ -210,12 +1110,92 @@ - (instancetype)initWithAO:(struct ao*)_ao {
+@@ -210,12 +1157,123 @@ - (instancetype)initWithAO:(struct ao*)_ao {
      return self;
  }
  - (void)handleRestartNotification:(NSNotification*)notification {
@@ -1155,6 +1207,8 @@ index c4ddf57..ffc7253 100644
 +        if (!ao)
 +            return NO;
 +        struct priv *p = ao->priv;
++        if (p->spdif_reload_requested)
++            return NO; // nothing will feed this read any more
 +        // Only the current item's loader counts: a call queued by a loader
 +        // torn down since must not vouch for its replacement.
 +        if (p->asset && resourceLoader == p->asset.resourceLoader)
@@ -1192,6 +1246,35 @@ index c4ddf57..ffc7253 100644
 +            MP_VERBOSE((struct ao *)ao, "loading request cancelled\n");
 +    }
 +}
++#if TARGET_OS_IPHONE
++// A device that connects makes the media server rebuild its audio path, and it
++// waits for its reader to finish first. The reader waits for bytes, which are
++// only fed as the playhead moves, and that has stopped: the server hangs until
++// its watchdog kills it. Reopening releases the reader.
++- (void)handleRouteChange:(NSNotification*)notification {
++    if ([notification.userInfo[AVAudioSessionRouteChangeReasonKey] unsignedIntegerValue] !=
++        AVAudioSessionRouteChangeReasonNewDeviceAvailable)
++        return;
++    @synchronized(self) {
++        if (!ao)
++            return;
++        struct priv *priv = ao->priv;
++        dispatch_async(priv->queue, ^{
++            @synchronized(self) {
++                if (!ao)
++                    return;
++                struct priv *p = ao->priv;
++                if (p->spdif_reload_requested || !p->item)
++                    return;
++                MP_WARN(ao, "audio device connected; reopening passthrough\n");
++                atomic_store(&avp_connect_deadline,
++                             mp_time_ns() + AVP_CONNECT_GRACE_NS);
++                avp_reopen(ao);
++            }
++        });
++    }
++}
++#endif
 +- (void)invalidate {
 +    @synchronized(self) {
 +        ao = NULL;
@@ -1204,7 +1287,7 @@ index c4ddf57..ffc7253 100644
  }
  @end
  
-@@ -223,20 +1203,124 @@ static int init(struct ao *ao)
+@@ -223,19 +1281,128 @@ static int init(struct ao *ao)
  {
      struct priv *p = ao->priv;
      AudioChannelLayout *layout = NULL;
@@ -1241,8 +1324,8 @@ index c4ddf57..ffc7253 100644
 +        NSInteger prefChannels = MIN(maxChannels, ao->channels.num);
 +        [instance setPreferredOutputNumberOfChannels:prefChannels error:nil];
 +    }
- #endif
- 
++#endif
++
 +    if ((p->queue = dispatch_queue_create(
 +        "avfoundation event",
 +        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0)
@@ -1295,8 +1378,13 @@ index c4ddf57..ffc7253 100644
 +#if TARGET_OS_OSX
 +        p->avp_volume = 1.0f; // AVPlayer's own default
 +        atomic_store(&p->avp_ao_volume, 1.0f);
-+#endif
+ #endif
 +        p->loader = [[AVPLoader alloc] initWithAO:ao];
++#if TARGET_OS_IPHONE
++        [[NSNotificationCenter defaultCenter] addObserver:p->loader
++            selector:@selector(handleRouteChange:)
++            name:AVAudioSessionRouteChangeNotification object:nil];
++#endif
 +        if ((p->avp_timer = dispatch_source_create(
 +                DISPATCH_SOURCE_TYPE_TIMER, 0, 0, p->queue)) == NULL) {
 +            MP_FATAL(ao, "failed to create feed timer\n");
@@ -1328,11 +1416,10 @@ index c4ddf57..ffc7253 100644
 +
 +        return CONTROL_OK;
 +    }
-+
+ 
      if ((p->renderer = [[AVSampleBufferAudioRenderer alloc] init]) == nil) {
          MP_FATAL(ao, "failed to create audio renderer\n");
-         MP_VERBOSE(ao, "AVSampleBufferAudioRenderer failed to initialize\n");
-@@ -247,21 +1331,41 @@ static int init(struct ao *ao)
+@@ -247,21 +1414,41 @@ static int init(struct ao *ao)
          MP_VERBOSE(ao, "AVSampleBufferRenderSynchronizer failed to initialize\n");
          goto error;
      }
@@ -1384,7 +1471,7 @@ index c4ddf57..ffc7253 100644
  
      [p->synchronizer addRenderer:p->renderer];
  #if HAVE_MACOS_11_3_FEATURES
-@@ -270,14 +1374,6 @@ static int init(struct ao *ao)
+@@ -270,14 +1457,6 @@ static int init(struct ao *ao)
      }
  #endif
  
@@ -1399,7 +1486,7 @@ index c4ddf57..ffc7253 100644
      // AVSampleBufferAudioRenderer only supports interleaved formats
      ao->format = af_fmt_from_planar(ao->format);
      if (af_fmt_is_planar(ao->format)) {
-@@ -324,6 +1420,23 @@ static int init(struct ao *ao)
+@@ -324,6 +1503,24 @@ static int init(struct ao *ao)
  
  error:
      talloc_free(layout);
@@ -1416,6 +1503,7 @@ index c4ddf57..ffc7253 100644
 +    }
 +#endif
 +    if (p->loader) {
++        [[NSNotificationCenter defaultCenter] removeObserver:p->loader];
 +        [p->loader invalidate];
 +        [p->loader release];
 +    }
@@ -1423,7 +1511,7 @@ index c4ddf57..ffc7253 100644
      if (p->renderer) [p->renderer release];
      if (p->synchronizer) [p->synchronizer release];
      if (p->queue) dispatch_release(p->queue);
-@@ -348,13 +1461,40 @@ static void uninit(struct ao *ao)
+@@ -348,13 +1545,41 @@ static void uninit(struct ao *ao)
  
      stop(ao);
  
@@ -1440,6 +1528,7 @@ index c4ddf57..ffc7253 100644
 +            [p->loader invalidate];
 +        });
 +        dispatch_release(p->avp_timer);
++        [[NSNotificationCenter defaultCenter] removeObserver:p->loader];
 +        [p->loader release];
 +        [p->player release];
 +        dispatch_release(p->queue);
@@ -1470,7 +1559,7 @@ index c4ddf57..ffc7253 100644
  
  #if TARGET_OS_IPHONE
      // The host deactivates its own session when it is done with it.
-@@ -370,7 +1510,7 @@ static void uninit(struct ao *ao)
+@@ -370,7 +1595,7 @@ static void uninit(struct ao *ao)
  #define OPT_BASE_STRUCT struct priv
  
  const struct ao_driver audio_out_avfoundation = {
@@ -1479,7 +1568,7 @@ index c4ddf57..ffc7253 100644
      .name           = "avfoundation",
      .uninit         = uninit,
      .init           = init,
-@@ -382,4 +1522,23 @@ static void uninit(struct ao *ao)
+@@ -382,4 +1607,23 @@ static void uninit(struct ao *ao)
      .list_devs      = ca_get_device_list,
  #endif
      .priv_size      = sizeof(struct priv),
@@ -1621,7 +1710,7 @@ index 85fa777..1322d28 100644
  
  #endif
 diff --git a/player/audio.c b/player/audio.c
-index 553873b..4ff815a 100644
+index 553873b..e931adf 100644
 --- a/player/audio.c
 +++ b/player/audio.c
 @@ -357,6 +357,17 @@ static void ao_chain_set_ao(struct ao_chain *ao_c, struct ao *ao)
@@ -1687,20 +1776,20 @@ index 553873b..4ff815a 100644
 +    // detaches the AO. A chain still allowed passthrough has not failed
 +    // before, so the reload's own spdif retry leaves it alone.
 +    struct ao_chain *ao_c = mpctx->ao_chain;
-+    bool fall_back = (events & AO_EVENT_PASSTHROUGH_FAILED) && ao_c &&
-+                     ao_c->ao == mpctx->ao && ao_c->spdif_passthrough &&
-+                     ao_c->track && ao_c->track->dec;
++    bool passthrough = ao_c && ao_c->ao == mpctx->ao &&
++                       ao_c->spdif_passthrough &&
++                       ao_c->track && ao_c->track->dec;
 +
 +    reload_audio_output(mpctx);
-+    if (!fall_back)
++    if (!passthrough)
 +        return;
 +
-+    if (!fall_back_to_pcm(mpctx, ao_c)) {
++    if ((events & AO_EVENT_PASSTHROUGH_FAILED) && !fall_back_to_pcm(mpctx, ao_c)) {
 +        MP_ERR(mpctx, "Error reinitializing audio.\n");
 +        error_on_track(mpctx, ao_c->track);
 +        return;
 +    }
-+    // The failed AO took audio it never played; the decoder would resume past
++    // The closed AO took audio it never played; the decoder would resume past
 +    // it. Decode again from where playback is.
 +    issue_refresh_seek(mpctx, MPSEEK_EXACT);
 +}
