@@ -1,7 +1,7 @@
 import Foundation
 import AppKit
 import CoreMedia
-import MPVKit
+import Libmpv
 
 // warning: metal API validation has been disabled to ignore crash when playing HDR videos.
 // Edit Scheme -> Run -> Diagnostics -> Metal API Validation -> Turn it off
