@@ -7,8 +7,8 @@ Subject: [PATCH] Add avfoundation support
  meson.build                 |    8 +
  meson.options               |    1 +
  video/out/vo.c              |    8 +
- video/out/vo_avfoundation.m | 1256 +++++++++++++++++++++++++++++++++++
- 4 files changed, 1273 insertions(+)
+ video/out/vo_avfoundation.m | 1240 +++++++++++++++++++++++++++++++++++
+ 4 files changed, 1257 insertions(+)
  create mode 100644 video/out/vo_avfoundation.m
 
 diff --git a/meson.build b/meson.build
@@ -70,10 +70,10 @@ index c9cde30478..64484b1b71 100644
  
 diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
 new file mode 100644
-index 0000000000..f6b2cc7995
+index 0000000000..7919faeaa2
 --- /dev/null
 +++ b/video/out/vo_avfoundation.m
-@@ -0,0 +1,1256 @@
+@@ -0,0 +1,1240 @@
 +/*
 + * This file is part of mpv.
 + *
@@ -578,46 +578,30 @@ index 0000000000..f6b2cc7995
 +    return result;
 +}
 +
++static void clear_subtitle_state(struct vo *vo);
++
 +// Publish one complete OSD image, never one image per subtitle object.
 +static void update_osd_image(struct vo *vo, struct sub_bitmap_list *list)
 +{
 +    struct priv *p = vo->priv;
-+    
-+    // Clear subtitles when there are none
++
 +    if (!list || list->num_items == 0) {
-+        if (p->has_subtitle) {
-+            p->has_subtitle = false;
-+            p->osd_change_id = 0;  // Reset change_id so next subtitle renders
-+            if (p->composite_osd) {
-+                if (p->cachedSubtitleImage) {
-+                    CGImageRelease(p->cachedSubtitleImage);
-+                    p->cachedSubtitleImage = NULL;
-+                }
-+                if (p->cachedSubtitleCIImage) {
-+                    CFRelease(p->cachedSubtitleCIImage);
-+                    p->cachedSubtitleCIImage = NULL;
-+                }
-+            } else {
-+                dispatch_async(dispatch_get_main_queue(), ^{
-+                    [CATransaction begin];
-+                    [CATransaction setDisableActions:YES];
-+                    p->osdLayer.contents = nil;
-+                    [CATransaction commit];
-+                });
-+            }
-+        }
++        if (p->has_subtitle)
++            clear_subtitle_state(vo);
 +        return;
 +    }
-+    
++
 +    // Always redraw to reflect live changes (e.g. scaling) even when paused.
-+    // Disable change_id-based caching per request to ensure immediate updates.
++    CGImageRef subtitleImage = render_subtitle_image(vo, list);
++    if (!subtitleImage) {
++        // A failed render can leave the old image paired with new bounds.
++        clear_subtitle_state(vo);
++        return;
++    }
++
 +    p->osd_change_id = list->change_id;
 +    p->has_subtitle = true;
-+    
-+    CGImageRef subtitleImage = render_subtitle_image(vo, list);
-+    if (!subtitleImage)
-+        return;
-+    
++
 +    if (p->composite_osd) {
 +        // Compositing mode: cache the image for use in draw_frame
 +        if (p->cachedSubtitleImage)
@@ -1126,7 +1110,7 @@ index 0000000000..f6b2cc7995
 +    }
 +}
 +
-+// Helper to clear all subtitle state (called on video change/stop)
++// Clear the published overlay and its geometry, keeping the reusable buffer.
 +static void clear_subtitle_state(struct vo *vo)
 +{
 +    struct priv *p = vo->priv;
