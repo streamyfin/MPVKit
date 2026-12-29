@@ -6,9 +6,9 @@ Subject: [PATCH] Add avfoundation support
 ---
  meson.build                 |    8 +
  meson.options               |    1 +
- video/out/vo.c              |    8 +
+ video/out/vo.c              |    14 +++-
  video/out/vo_avfoundation.m | 1319 +++++++++++++++++++++++++++++++++++
- 4 files changed, 1336 insertions(+)
+ 4 files changed, 1341 insertions(+), 1 deletion(-)
  create mode 100644 video/out/vo_avfoundation.m
 
 diff --git a/meson.build b/meson.build
@@ -68,6 +68,32 @@ index c9cde30478..64484b1b71 100644
      &video_out_gpu_next,
      &video_out_gpu,
  
+@@ -1079,13 +1087,14 @@ static void do_redraw(struct vo *vo)
+         return;
+ 
+     mp_mutex_lock(&in->lock);
+-    in->request_redraw = false;
+ 
++    // Nothing is drawn here: a request made since VOCTRL_REDRAW must stay.
+     if (vo->driver->caps & (VO_CAP_NORETAIN | VO_CAP_UNTIMED)) {
+         mp_mutex_unlock(&in->lock);
+         return;
+     }
+ 
++    in->request_redraw = false;
+     bool full_redraw = in->dropped_frame;
+     struct vo_frame *frame = vo_frame_ref(in->current_frame);
+     if (frame)
+@@ -1186,6 +1195,9 @@ static MP_THREAD_VOID vo_thread(void *ptr)
+             int64_t max_interval = in->vsync_interval > 1 ? in->vsync_interval : 0;
+             // Some windowing platforms break if we submit frames too fast.
+             if (vo->previous_redraw_time + max_interval <= now) {
++                mp_mutex_lock(&in->lock);
++                in->request_redraw = false;
++                mp_mutex_unlock(&in->lock);
+                 vo->driver->control(vo, VOCTRL_REDRAW, NULL);
+                 do_redraw(vo); // now is a good time
+                 vo->previous_redraw_time = now;
 diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
 new file mode 100644
 index 0000000000..fdac77a5af
