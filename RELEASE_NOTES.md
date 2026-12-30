@@ -33,6 +33,10 @@ See the [mpv 0.42.0](https://github.com/mpv-player/mpv/releases/tag/v0.42.0) and
   Fredrik Burmester.
 - `0102-ao-keep-the-host-audio-session`: the audio session above.
 - `0103-demux-lavf-reuse-hls-connections`: the HLS connections above.
+- `0104-ao-audiounit-declare-the-layout`: 5.1 and 7.1 stay surround on routes that name no channel
+  layout but have the channels (Apple TV over Dolby MAT). Other routes keep the stereo of 0101.
+- `0105-ao-avfoundation-compressed-passthrough`: E-AC-3 passthrough through `ao=avfoundation`, for
+  apps that set `audio-spdif=eac3`. Ported from edde746/mpv-build.
 
 ## Thanks
 
