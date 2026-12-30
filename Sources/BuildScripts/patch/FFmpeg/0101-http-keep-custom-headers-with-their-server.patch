@@ -1,0 +1,212 @@
+From: Gauvain <contact@uruk.dev>
+Date: Wed, 30 Dec 2026 22:53:04 +0100
+Subject: [PATCH] http: keep custom headers with their server after a redirect
+
+The headers option went with a request wherever a redirect led. The headers now
+stay on the host and port the address names, and never go from https to http.
+Accept, Accept-Encoding, Content-Length, Content-Type and Range may still
+follow, because the request depends on them. A seek starts from the first
+address again, with its headers.
+---
+ libavformat/http.c
+
+--- a/libavformat/http.c
++++ b/libavformat/http.c
+@@ -144,6 +144,8 @@
+      ************************/
+     URLContext *hd;
+     char *uri;
++    /* A redirect led to another server than uri's: s->headers stay behind. */
++    int left_server;
+     char *new_location;
+     int http_code;
+     int64_t expires;
+@@ -433,7 +435,58 @@
+ 
+     return 0;
+ }
++
++/* Whether the headers set for a server may go to an address: the same host and
++ * port, a scheme's default port counting as none, and never over http once the
++ * server is on https. */
++static int same_server(const char *server, const char *target)
++{
++    char proto1[10], proto2[10], host1[1024], host2[1024];
++    int port1, port2, https1, https2;
++
++    av_url_split(proto1, sizeof(proto1), NULL, 0, host1, sizeof(host1), &port1, NULL, 0, server);
++    av_url_split(proto2, sizeof(proto2), NULL, 0, host2, sizeof(host2), &port2, NULL, 0, target);
++    https1 = !av_strcasecmp(proto1, "https");
++    https2 = !av_strcasecmp(proto2, "https");
++    if (port1 == (https1 ? 443 : 80))
++        port1 = -1;
++    if (port2 == (https2 ? 443 : 80))
++        port2 = -1;
++    return !av_strcasecmp(host1, host2) && port1 == port2 && (https2 || !https1);
++}
++
++/* The custom headers for the current location. Which of them is a secret is
++ * not known here: once a redirect left the server, only the ones the request
++ * itself depends on go on. */
++static int custom_headers(HTTPContext *s, char **headers)
++{
++    static const char *const kept[] = {
++        "Accept:", "Accept-Encoding:", "Content-Length:", "Content-Type:", "Range:",
++    };
++    AVBPrint buf;
++    int keep = 0;
+ 
++    *headers = NULL;
++    if (!s->headers)
++        return 0;
++
++    av_bprint_init(&buf, 0, AV_BPRINT_SIZE_UNLIMITED);
++    for (const char *line = s->headers; *line;) {
++        size_t len = strcspn(line, "\n");
++        len += line[len] == '\n';
++        /* a folded line goes with the one before it */
++        if (*line != ' ' && *line != '\t') {
++            keep = !s->left_server;
++            for (int i = 0; i < FF_ARRAY_ELEMS(kept); i++)
++                keep |= av_stristart(line, kept[i], NULL);
++        }
++        if (keep)
++            av_bprint_append_data(&buf, line, len);
++        line += len;
++    }
++    return av_bprint_finalize(&buf, headers);
++}
++
+ /* The redirects that http_open_cnx() follows. */
+ static int is_redirect(int http_code)
+ {
+@@ -483,6 +536,7 @@
+             ret = AVERROR(ENOMEM);
+             goto fail;
+         }
++        s->left_server |= !same_server(s->uri, s->location);
+         goto redo;
+     }
+ 
+@@ -564,6 +618,7 @@
+ 
+         av_free(s->location);
+         s->location = s->new_location;
++        s->left_server |= !same_server(s->uri, s->location);
+         s->new_location = NULL;
+         s->nb_redirects++;
+ 
+@@ -648,6 +703,7 @@
+     s->uri = av_strdup(uri);
+     if (!s->uri)
+         return AVERROR(ENOMEM);
++    s->left_server = 0;
+ 
+     if ((ret = av_opt_set_dict(s, opts)) < 0)
+         return ret;
+@@ -1629,7 +1685,7 @@
+     HTTPContext *s = h->priv_data;
+     int post, err;
+     AVBPrint request;
+-    char *authstr = NULL, *proxyauthstr = NULL;
++    char *authstr = NULL, *proxyauthstr = NULL, *headers = NULL;
+     uint64_t off = s->off;
+     const char *method;
+     int send_expect_100 = 0;
+@@ -1637,6 +1693,9 @@
+ 
+     av_bprint_init_for_buffer(&request, s->buffer, sizeof(s->buffer));
+ 
++    if ((err = custom_headers(s, &headers)) < 0)
++        goto done;
++
+     /* send http header */
+     post = h->flags & AVIO_FLAG_WRITE;
+ 
+@@ -1679,20 +1738,20 @@
+     if (post && s->chunked_post)
+         av_bprintf(&request, "Transfer-Encoding: chunked\r\n");
+     /* set default headers if needed */
+-    if (!has_header(s->headers, "\r\nUser-Agent: "))
++    if (!has_header(headers, "\r\nUser-Agent: "))
+         av_bprintf(&request, "User-Agent: %s\r\n", s->user_agent);
+     if (s->referer) {
+         /* set default headers if needed */
+-        if (!has_header(s->headers, "\r\nReferer: "))
++        if (!has_header(headers, "\r\nReferer: "))
+             av_bprintf(&request, "Referer: %s\r\n", s->referer);
+     }
+-    if (!has_header(s->headers, "\r\nAccept: "))
++    if (!has_header(headers, "\r\nAccept: "))
+         av_bprintf(&request, "Accept: */*\r\n");
+     // Note: we send the Range header on purpose, even when we're probing,
+     // since it allows us to detect more reliably if a (non-conforming)
+     // server supports seeking by analysing the reply headers.
+     int is_partial_request = 0;
+-    if (!has_header(s->headers, "\r\nRange: ") && !post && (s->off > 0 || s->end_off || s->seekable != 0)) {
++    if (!has_header(headers, "\r\nRange: ") && !post && (s->off > 0 || s->end_off || s->seekable != 0)) {
+         av_bprintf(&request, "Range: bytes=%"PRIu64"-", s->off);
+         uint64_t req_size = request_size(h);
+         if (req_size && s->seekable != 0) {
+@@ -1709,36 +1768,36 @@
+             av_bprintf(&request, "%"PRId64, s->end_off - 1);
+         av_bprintf(&request, "\r\n");
+     }
+-    if (send_expect_100 && !has_header(s->headers, "\r\nExpect: "))
++    if (send_expect_100 && !has_header(headers, "\r\nExpect: "))
+         av_bprintf(&request, "Expect: 100-continue\r\n");
+ 
+-    if (!has_header(s->headers, "\r\nConnection: ")) {
++    if (!has_header(headers, "\r\nConnection: ")) {
+         keep_alive = s->multiple_requests > 0;
+         if (s->multiple_requests < 0 /* auto */ && is_partial_request)
+             keep_alive = 1;
+         av_bprintf(&request, "Connection: %s\r\n", keep_alive ? "keep-alive" : "close");
+     }
+ 
+-    if (!has_header(s->headers, "\r\nHost: "))
++    if (!has_header(headers, "\r\nHost: "))
+         av_bprintf(&request, "Host: %s\r\n", hoststr);
+-    if (!has_header(s->headers, "\r\nContent-Length: ") && s->post_data)
++    if (!has_header(headers, "\r\nContent-Length: ") && s->post_data)
+         av_bprintf(&request, "Content-Length: %d\r\n", s->post_datalen);
+ 
+-    if (!has_header(s->headers, "\r\nContent-Type: ") && s->content_type)
++    if (!has_header(headers, "\r\nContent-Type: ") && s->content_type)
+         av_bprintf(&request, "Content-Type: %s\r\n", s->content_type);
+-    if (!has_header(s->headers, "\r\nCookie: ") && s->cookies) {
++    if (!has_header(headers, "\r\nCookie: ") && s->cookies) {
+         char *cookies = NULL;
+         if (!get_cookies(s, &cookies, local_path) && cookies) {
+             av_bprintf(&request, "Cookie: %s\r\n", cookies);
+             av_free(cookies);
+         }
+     }
+-    if (!has_header(s->headers, "\r\nIcy-MetaData: ") && s->icy)
++    if (!has_header(headers, "\r\nIcy-MetaData: ") && s->icy)
+         av_bprintf(&request, "Icy-MetaData: 1\r\n");
+ 
+     /* now add in custom headers */
+-    if (s->headers)
+-        av_bprintf(&request, "%s", s->headers);
++    if (headers)
++        av_bprintf(&request, "%s", headers);
+ 
+     if (authstr)
+         av_bprintf(&request, "%s", authstr);
+@@ -1812,6 +1871,7 @@
+ 
+     err = 0;
+ done:
++    av_freep(&headers);
+     av_freep(&authstr);
+     av_freep(&proxyauthstr);
+     return err;
+@@ -2266,6 +2326,7 @@
+         av_free(s->location);
+         s->location = new_uri;
+     }
++    s->left_server = 0;
+ 
+     /* we save the old context in case the seek fails */
+     old_buf_size = s->buf_end - s->buf_ptr;
