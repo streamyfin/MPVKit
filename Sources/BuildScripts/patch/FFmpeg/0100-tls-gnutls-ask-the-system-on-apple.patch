@@ -1,0 +1,144 @@
+From: Gauvain <contact@uruk.dev>
+Date: Wed, 30 Dec 2026 22:48:52 +0100
+Subject: [PATCH] tls_gnutls: ask the system about certificates on Apple platforms
+
+GnuTLS has no CA of its own on iOS and tvOS, and an app cannot list the
+system's. A CA file written for the server of a stream covers that server only:
+one it redirects to, or the host of an HLS segment, is refused when its
+certificate comes from another CA.
+
+Without a CA file, SecTrust now judges the certificate of every connection, the
+host name included. The evaluation can wait for the network, so it runs on
+another thread: the interrupt callback still stops the opening, and an answer
+that takes 15 seconds counts as a refusal. A CA file works as before.
+---
+ libavformat/tls_gnutls.c
+
+--- a/libavformat/tls_gnutls.c
++++ b/libavformat/tls_gnutls.c
+@@ -24,6 +24,10 @@
+ #include <gnutls/gnutls.h>
+ #include <gnutls/dtls.h>
+ #include <gnutls/x509.h>
++#ifdef __APPLE__
++#include <dispatch/dispatch.h>
++#include <Security/Security.h>
++#endif
+ 
+ #include "config_components.h"
+ 
+@@ -525,10 +529,90 @@
+             goto end;
+         }
+     } while (ret);
++
++end:
++    return ret;
++}
++
++#ifdef __APPLE__
++/* How long the system may take to answer, in tenths of a second. */
++#define SYSTEM_TRUST_TIMEOUT 150
++
++/* The system's verdict on the peer's certificate, as for any other connection
++ * of the app: its CAs, the ones the user trusts, the host name, revocations,
++ * and an intermediate the server did not send. GnuTLS has no CA of its own on
++ * iOS and tvOS. */
++static int verify_with_system(URLContext *h, gnutls_session_t session, const char *host)
++{
++    unsigned int nb = 0;
++    const gnutls_datum_t *peers = gnutls_certificate_get_peers(session, &nb);
++    CFMutableArrayRef certs = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
++    CFStringRef name = CFStringCreateWithCString(NULL, host, kCFStringEncodingUTF8);
++    SecPolicyRef policy = name ? SecPolicyCreateSSL(true, name) : NULL;
++    SecTrustRef trust = NULL;
++    dispatch_semaphore_t done = NULL;
++    __block bool trusted = false;
++    int ret = AVERROR(EIO);
++
++    for (unsigned int i = 0; certs && peers && i < nb; i++) {
++        CFDataRef der = CFDataCreate(NULL, peers[i].data, peers[i].size);
++        SecCertificateRef cert = der ? SecCertificateCreateWithData(NULL, der) : NULL;
++        if (cert) {
++            CFArrayAppendValue(certs, cert);
++            CFRelease(cert);
++        }
++        if (der)
++            CFRelease(der);
++    }
++    /* One certificate that cannot be read is a refusal: the first of those left
++     * would be judged as the peer's. */
++    if (!policy || !certs || !nb || CFArrayGetCount(certs) != nb ||
++        SecTrustCreateWithCertificates(certs, policy, &trust) != errSecSuccess ||
++        !(done = dispatch_semaphore_create(0))) {
++        av_log(h, AV_LOG_ERROR, "Unable to read the certificate of %s\n", host);
++        goto end;
++    }
++
++    /* The evaluation can wait for the network, and nothing interrupts it: it
++     * runs aside, and holds what it uses for as long as it needs. */
++    CFRetain(trust);
++    dispatch_retain(done);
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++        trusted = SecTrustEvaluateWithError(trust, NULL);
++        CFRelease(trust);
++        dispatch_semaphore_signal(done);
++        dispatch_release(done);
++    });
++    for (int waited = 0; dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 10)); waited++) {
++        if (ff_check_interrupt(&h->interrupt_callback)) {
++            ret = AVERROR_EXIT;
++            goto end;
++        }
++        if (waited >= SYSTEM_TRUST_TIMEOUT) {
++            av_log(h, AV_LOG_ERROR, "The system did not check the certificate of %s in time\n", host);
++            ret = AVERROR(ETIMEDOUT);
++            goto end;
++        }
++    }
++    if (trusted)
++        ret = 0;
++    else
++        av_log(h, AV_LOG_ERROR, "The system does not trust the certificate of %s\n", host);
+ 
+ end:
++    if (done)
++        dispatch_release(done);
++    if (trust)
++        CFRelease(trust);
++    if (policy)
++        CFRelease(policy);
++    if (name)
++        CFRelease(name);
++    if (certs)
++        CFRelease(certs);
+     return ret;
+ }
++#endif
+ 
+ static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **options)
+ {
+@@ -551,7 +635,7 @@
+     }
+ 
+     gnutls_certificate_allocate_credentials(&c->cred);
+-    if (s->ca_file) {
++    if (s->ca_file && *s->ca_file) {
+         ret = gnutls_certificate_set_x509_trust_file(c->cred, s->ca_file, GNUTLS_X509_FMT_PEM);
+         if (ret < 0)
+             av_log(h, AV_LOG_ERROR, "%s\n", gnutls_strerror(ret));
+@@ -654,6 +738,14 @@
+             goto fail;
+     }
+     c->need_shutdown = 1;
++#ifdef __APPLE__
++    /* mpv passes an unset tls-ca-file as an empty name. */
++    if (s->verify && !s->listen && (!s->ca_file || !*s->ca_file)) {
++        ret = verify_with_system(h, c->session, s->host);
++        if (ret < 0)
++            goto fail;
++    } else
++#endif
+     if (s->verify) {
+         unsigned int status, cert_list_size;
+         gnutls_x509_crt_t cert;

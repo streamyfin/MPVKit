@@ -242,6 +242,7 @@ framework module MPVKit {
     link framework "CoreVideo"
     link framework "Metal"
     link framework "QuartzCore"
+    link framework "Security"
     link framework "VideoToolbox"
     link "bz2"
     link "c++"
