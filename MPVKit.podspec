@@ -36,6 +36,7 @@ Pod::Spec.new do |s|
     'CoreMedia',
     'Metal',
     'QuartzCore',
+    'Security',
     'VideoToolbox'
   ]
 

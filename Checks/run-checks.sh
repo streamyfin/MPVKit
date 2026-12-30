@@ -147,9 +147,10 @@ fi
 check local play "$HERE/media/hls/main.m3u8"
 result local "local: "
 
-# 5. HTTPS with certificate verification on: played with the authority, refused without it.
+# 5. HTTPS with certificate verification on: played with the authority, refused without it, and played
+#    again without a CA file once the simulator trusts the authority (it is only valid for a day).
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=mpvkit-check" \
-    -addext "subjectAltName=IP:127.0.0.1" -keyout "$WORK/key.pem" -out "$WORK/cert.pem" 2>/dev/null
+    -addext "subjectAltName=IP:127.0.0.1" -addext "extendedKeyUsage=serverAuth" -keyout "$WORK/key.pem" -out "$WORK/cert.pem" 2>/dev/null
 cat "$WORK/cert.pem" "$WORK/key.pem" >"$WORK/server.pem"
 TLS_PORT=$(free_port)
 serve "$TLS_PORT" --tls "$WORK/server.pem"
@@ -165,6 +166,9 @@ else
     report FAIL "https without the authority: no result (exit status $CHECK_STATUS)"
     show_log https-untrusted
 fi
+xcrun simctl keychain "$UDID" add-root-cert "$WORK/cert.pem"
+check https-system play "https://127.0.0.1:$TLS_PORT/main.m3u8" tls-verify=yes
+result https-system "https with an authority the system trusts: "
 
 # 6. Audio session: mpv's audiounit output keeps the category, policy and mode the host set.
 check session session "$HERE/media/tone.flac"
