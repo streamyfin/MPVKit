@@ -111,8 +111,8 @@ static int frameCount;
 }
 @end
 
-/// Runs mpv's events until a frame newer than `count` arrives. NULL when none does in `seconds`.
-static CVPixelBufferRef nextFrameWithin(mpv_handle *mpv, int count, double seconds) CF_RETURNS_RETAINED {
+/// Runs mpv's events until a frame newer than number `*seen` arrives, and sets `*seen` to its number. NULL when none does in `seconds`.
+static CVPixelBufferRef nextFrameWithin(mpv_handle *mpv, int *seen, double seconds) CF_RETURNS_RETAINED {
     NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:seconds];
     while (limit.timeIntervalSinceNow > 0) {
         mpv_event *event = mpv_wait_event(mpv, 0.05);
@@ -121,7 +121,10 @@ static CVPixelBufferRef nextFrameWithin(mpv_handle *mpv, int count, double secon
             fprintf(stderr, "[%s] %s", m->prefix, m->text);
         }
         @synchronized(CaptureLayer.class) {
-            if (frameCount > count) return CVPixelBufferRetain(lastFrame);
+            if (frameCount > *seen) {
+                *seen = frameCount; // read with the frame: one more may come right after
+                return CVPixelBufferRetain(lastFrame);
+            }
         }
     }
     return NULL;
@@ -168,21 +171,22 @@ static void checkOverlay(const char *url, const char *subtitles, NSDictionary<NS
     const char *load[] = {"loadfile", url, NULL};
     mpv_command(mpv, load);
 
-    CVPixelBufferRef text = nextFrameWithin(mpv, 0, 20);
+    int seen = 0;
+    CVPixelBufferRef text = nextFrameWithin(mpv, &seen, 20);
     // Lets the redraws that follow the start go by, so the next frame is the one asked for.
-    int seen = frameCount;
-    for (CVPixelBufferRef extra; (extra = nextFrameWithin(mpv, seen, 0.5)); seen = frameCount) { CVPixelBufferRelease(text); text = extra; }
+    for (CVPixelBufferRef extra; (extra = nextFrameWithin(mpv, &seen, 0.5));) { CVPixelBufferRelease(text); text = extra; }
     char *format = mpv_get_property_string(mpv, "video-out-params/pixelformat");
     NSString *output = @(format ?: "none");
     mpv_free(format);
 
     mpv_set_property_string(mpv, "sid", "no");
-    CVPixelBufferRef removed = nextFrameWithin(mpv, seen, 5);
+    CVPixelBufferRef removed = nextFrameWithin(mpv, &seen, 5);
+    // Skips the frames already here: the next one must come from the seek.
     @synchronized(CaptureLayer.class) { seen = frameCount; }
     // A new draw of the same picture with no subtitle: what both frames are compared with.
     // no-osd, or mpv draws its seek bar on it.
     mpv_command_string(mpv, "no-osd seek 0 absolute+exact");
-    CVPixelBufferRef bare = nextFrameWithin(mpv, seen, 5);
+    CVPixelBufferRef bare = nextFrameWithin(mpv, &seen, 5);
 
     double drawn = difference(text, bare), left = difference(removed, bare);
     // Letters cover a part of the picture: all of it changing would be a colour shift, not text. Drawing
