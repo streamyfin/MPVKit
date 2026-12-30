@@ -34,7 +34,6 @@ demuxer ogg
 demuxer mp3
 demuxer wav
 demuxer srt
-demuxer sup
 demuxer ass
 demuxer webvtt
 filter aresample

@@ -7,7 +7,7 @@ possible, all listed here. Everything not listed is upstream's file, as is.
 
 | Where | What | Why |
 | --- | --- | --- |
-| `Sources/BuildScripts/XCFrameworkBuild/main.swift` | `BuildCombinedFramework().build()` after mpv, `-Dvo-avfoundation=enabled` for every platform, sixel, dvdnav and x11 turned off, and `--enable-demuxer=sup` | Keeps the upstream file mergeable: everything else of ours is in `streamyfin.swift`. The three turned off leak in from Homebrew and break the app's link. The app plays downloaded PGS subtitles from `.sup` files |
+| `Sources/BuildScripts/XCFrameworkBuild/main.swift` | `BuildCombinedFramework().build()` after mpv, `-Dvo-avfoundation=enabled` for every platform, and sixel, dvdnav and x11 turned off | Keeps the upstream file mergeable: everything else of ours is in `streamyfin.swift`. The three turned off leak in from Homebrew and break the app's link |
 | `Sources/BuildScripts/XCFrameworkBuild/streamyfin.swift` | Runs `create-combined-framework.sh`, fails the build when it is missing | The app links one framework, not twenty |
 | `Sources/BuildScripts/create-combined-framework.sh` | Fuses the libraries into one `MPVKit.xcframework` for iOS and tvOS, zips it with `LICENSE`, `THIRD_PARTY.md` and `licenses/` | One CocoaPods dependency for the app. Leaves out Samba, OpenSSL and LuaJIT, which an LGPL build does not use |
 | `Sources/BuildScripts/patch/libmpv/0100-vo-avfoundation.patch` | The AVFoundation video output (Alex Kim, Fredrik Burmester) | Picture in Picture, VideoToolbox, composited subtitles, HDR and Dolby Vision through `AVSampleBufferDisplayLayer`. Also changes `vo.c`, so that a redraw asked for in pause is not lost |
