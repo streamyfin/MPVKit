@@ -1,40 +1,49 @@
-# MPVKit 1.1.1-av1
+# MPVKit 1.1.1-av2
 
-mpvkit 1.1.1 (mpv 0.42.0, FFmpeg 9.1) for iOS and tvOS, as one static `MPVKit.xcframework`.
-
-## Licence
-
-The framework is now LGPL version 3 or later. It has no GPL or nonfree part: Samba (`smb://`),
-OpenSSL and LuaJIT are no longer in it. `LICENSE`, `THIRD_PARTY.md` and `licenses/` sit next to
-the framework in the zip and list every library inside, with its version, licence and source.
+mpvkit 1.1.1 (mpv 0.42.0, FFmpeg 9.1) for iOS and tvOS, as one static `MPVKit.xcframework`. Same mpv
+and FFmpeg as 1.1.1-av1, with fixes for https servers, anamorphic video and subtitles.
 
 ## Changes for apps
 
-- iOS and tvOS 15.0 at least.
-- TLS certificates are verified the way mpv does it by default. Upstream's patch that turns
-  `tls-verify` off is not applied here. GnuTLS has no access to the system trust store, so set
-  `tls-verify` and `tls-ca-file` yourself.
-- An audio session the app configured is no longer changed by mpv: its category, route sharing
-  policy (long-form audio for AirPlay) and mode stay, and mpv no longer deactivates it on close.
-- HLS reuses its connections again. mpv 0.42 without libcurl opened one connection per segment.
-- FFmpeg's `avfoundation` input device (camera and microphone capture) is no longer built.
+- **https certificates:** without `tls-ca-file`, iOS and tvOS now judge the certificate of every
+  https connection, redirects included. A film redirected to a server with another certificate
+  authority plays. Leave `tls-verify` on and stop setting `tls-ca-file`: with a CA file, nothing
+  changes. A connection the system has not judged after 15 seconds is refused.
+- **Custom headers:** `http-header-fields` stay with the host and port of the address you open. A
+  redirect to another server, or from https to http, goes on without them. If a server redirects to
+  another name and needs its headers there, use its final address. HLS segments on another host
+  still get them.
+- **Anamorphic video:** the picture has its real shape. A 720x480 DVD rip flagged 16:9 was drawn
+  squashed.
+- **Two subtitle tracks:** `sid` and `secondary-sid` both show. Only one of the two did before.
+- **Linking:** the framework now needs `Security`. The podspec and the module map name it.
 
-## From mpv 0.42 and FFmpeg 9.1
+The framework is built with Xcode 27.
 
-See the [mpv 0.42.0](https://github.com/mpv-player/mpv/releases/tag/v0.42.0) and
-[FFmpeg](https://ffmpeg.org/download.html#releases) release notes, and mpvkit's
-[1.1.1](https://github.com/mpvkit/MPVKit/releases/tag/1.1.1).
+## Our patches
 
-## Our patches on mpv
+On mpv:
 
 - `0100-vo-avfoundation`: the AVFoundation video output (Picture in Picture, VideoToolbox,
-  composited subtitles, HDR and Dolby Vision). Alex Kim, Fredrik Burmester.
+  composited subtitles, HDR and Dolby Vision). Alex Kim, Fredrik Burmester. Pixel shape by Morgan
+  Prior, two subtitle tracks by demrom.
 - `0101-ao-audiounit-stereo-fallback`: stereo when a route refuses or garbles its channel layout.
   Fredrik Burmester.
-- `0102-ao-keep-the-host-audio-session`: the audio session above.
-- `0103-demux-lavf-reuse-hls-connections`: the HLS connections above.
+- `0102-ao-keep-the-host-audio-session`: an audio session the app configured stays as it is.
+- `0103-demux-lavf-reuse-hls-connections`: HLS reuses its connections without libcurl.
+
+On FFmpeg, both new:
+
+- `0100-tls-gnutls-ask-the-system-on-apple`: the certificates above.
+- `0101-http-keep-custom-headers-with-their-server`: the headers above.
+
+## Licence
+
+LGPL version 3 or later, with no GPL or nonfree part. `LICENSE`, `THIRD_PARTY.md` and `licenses/`
+sit next to the framework in the zip and list every library inside, with its version, licence and
+source.
 
 ## Thanks
 
-To mpvkit and its maintainers for the build this release follows, to Alex Kim for the
-AVFoundation video output, and to everyone who sent a fix or a report.
+To Morgan Prior and demrom for their fixes, to mpvkit and its maintainers for the build this release
+follows, and to everyone who sent a report.

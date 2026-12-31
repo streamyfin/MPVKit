@@ -1,6 +1,6 @@
 Pod::Spec.new do |s|
   s.name             = 'MPVKit'
-  s.version          = '1.1.1-av1'
+  s.version          = '1.1.1-av2'
   s.summary          = 'mpv and FFmpeg for iOS and tvOS, with an AVFoundation video output'
   s.description      = <<-DESC
     mpvkit 1.1.1 (mpv 0.42.0, FFmpeg 9.1) as one static MPVKit.xcframework for
@@ -8,6 +8,7 @@ Pod::Spec.new do |s|
     Adds the vo_avfoundation video output (Picture in Picture, VideoToolbox,
     composited subtitles, HDR and Dolby Vision), keeps the audio session the
     app configured, falls back to stereo on channel layouts mpv cannot use,
+    lets the system judge https certificates when no CA file is set,
     and reuses HLS connections. Third-party notices are in THIRD_PARTY.md.
   DESC
 
