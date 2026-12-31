@@ -7,17 +7,17 @@ possible, all listed here. Everything not listed is upstream's file, as is.
 
 | Where | What | Why |
 | --- | --- | --- |
-| `Sources/BuildScripts/XCFrameworkBuild/main.swift` | Three lines: `BuildCombinedFramework().build()` after mpv, and `-Dvo-avfoundation=enabled` for every platform | Keeps the upstream file mergeable. Everything else of ours is in `streamyfin.swift` |
+| `Sources/BuildScripts/XCFrameworkBuild/main.swift` | `BuildCombinedFramework().build()` after mpv, `-Dvo-avfoundation=enabled` for every platform, and sixel, dvdnav and x11 turned off | Keeps the upstream file mergeable: everything else of ours is in `streamyfin.swift`. The three turned off leak in from Homebrew and break the app's link |
 | `Sources/BuildScripts/XCFrameworkBuild/streamyfin.swift` | Runs `create-combined-framework.sh`, fails the build when it is missing | The app links one framework, not twenty |
 | `Sources/BuildScripts/create-combined-framework.sh` | Fuses the libraries into one `MPVKit.xcframework` for iOS and tvOS, zips it with `LICENSE`, `THIRD_PARTY.md` and `licenses/` | One CocoaPods dependency for the app. Leaves out Samba, OpenSSL and LuaJIT, which an LGPL build does not use |
-| `Sources/BuildScripts/patch/libmpv/0100-vo-avfoundation.patch` | The AVFoundation video output (Alex Kim, Fredrik Burmester) | Picture in Picture, VideoToolbox, composited subtitles, HDR and Dolby Vision through `AVSampleBufferDisplayLayer` |
+| `Sources/BuildScripts/patch/libmpv/0100-vo-avfoundation.patch` | The AVFoundation video output (Alex Kim, Fredrik Burmester) | Picture in Picture, VideoToolbox, composited subtitles, HDR and Dolby Vision through `AVSampleBufferDisplayLayer`. Also changes `vo.c`, so that a redraw asked for in pause is not lost |
 | `…/0101-ao-audiounit-stereo-fallback.patch` | `ao_audiounit` falls back to stereo when the route refuses its channel layout or reports channels mpv cannot use (Fredrik Burmester) | tvOS HDMI routes with Atmos "Continuous Audio Output" otherwise play silence or no audio at all |
 | `…/0102-ao-keep-the-host-audio-session.patch` | `ao_audiounit` and `ao_avfoundation` leave a session the app configured as it is | mpv reset the route sharing policy (long-form audio for AirPlay) and the mode each time audio opened, and deactivated the session on close |
 | `…/0103-demux-lavf-reuse-hls-connections.patch` | Without libcurl, FFmpeg opens an http(s) HLS manifest itself again | mpv 0.42 (13a4bfbc1) with FFmpeg 9 (17bc88e67f) opened one connection per segment: 41 for 40 segments instead of 4. Remove it when the build gets libcurl |
 | `Sources/BuildScripts/patch/FFmpeg/0100-tls-gnutls-ask-the-system-on-apple.patch` | With `tls-verify` on and no `tls-ca-file`, the system (SecTrust) judges the certificate of every https connection | GnuTLS has no CA on iOS and tvOS. A CA file made for one server refused the ones it redirects to ([streamyfin#3027](https://github.com/streamyfin/streamyfin/issues/3027)) |
 | `…/0101-http-keep-custom-headers-with-their-server.patch` | A redirect to another host or port than the address opened, or to http when that address is https, goes on without `http-header-fields` | They often hold secrets. Same rule as the app ([streamyfin#2987](https://github.com/streamyfin/streamyfin/pull/2987)). Not covered: the HLS reader opens segment addresses itself, with the headers, on another host too, for instance when the playlist was redirected there |
 | Upstream's `0004-default-tls-verify-off.patch` | Deleted | mpv checks certificates by default. A playback that fails beats a connection that is not verified |
-| `Checks/` | A program run on the iPhone and Apple TV simulators against a built framework: licence, codecs and filters, HLS with a required header and its connection count, a redirect to another port without that header, a local playlist, HTTPS with the authority, without it, and with one the system trusts, the audio session | What a build must keep, checked on every run |
+| `Checks/` | A program run on the iPhone and Apple TV simulators against a built framework: licence, codecs and filters, HLS with a required header and its connection count, a redirect to another port without that header, a local playlist, HTTPS with the authority, without it, and with one the system trusts, the audio session, subtitles composited into the frames | What a build must keep, checked on every run |
 | `Checks/third-party.test.sh`, `THIRD_PARTY.md`, `licenses/` | Every linked library with its version, licence and source, and the licence texts | Required by the licences, and by the LGPL for relinking |
 | `.github/workflows/mpvkit.yml`, `scripts/should-publish.sh` | Build, check, publish | Publishes only a name that has no release yet, and only the zip that passed the checks |
 | `MPVKit.podspec`, `RELEASE_NOTES.md` | What the app downloads, and the notes of the next release | |
@@ -38,7 +38,7 @@ git switch -c build/mpvkit-<tag> origin/main
 git merge --no-ff upstream-<tag>
 ```
 
-1. Conflicts: keep upstream's side everywhere except `README.md` (ours) and our three lines in
+1. Conflicts: keep upstream's side everywhere except `README.md` (ours) and our lines in
    `main.swift`. If upstream brings back a patch that turns TLS verification off, delete it again.
 2. Check that our patches still apply, on a fresh clone of the mpv and FFmpeg versions `main.swift` now builds:
 
