@@ -8,8 +8,9 @@ Pod::Spec.new do |s|
     Adds the vo_avfoundation video output (Picture in Picture, VideoToolbox,
     composited subtitles, HDR and Dolby Vision), keeps the audio session the
     app configured, falls back to stereo on channel layouts mpv cannot use,
-    lets the system judge https certificates when no CA file is set,
-    and reuses HLS connections. Third-party notices are in THIRD_PARTY.md.
+    lets the system judge https certificates when tls-verify is on and no CA
+    file is set, and reuses HLS connections. Third-party notices are in
+    THIRD_PARTY.md.
   DESC
 
   s.homepage         = 'https://github.com/streamyfin/MPVKit'
