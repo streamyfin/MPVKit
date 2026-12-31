@@ -15,6 +15,8 @@ adds:
   Vision;
 - audio outputs that leave an audio session the app configured as it is, and fall back to stereo
   on routes whose channel layout mpv cannot use;
+- https certificates judged by iOS and tvOS when `tls-verify` is on, mpv's default, and no CA file
+  is set;
 - HLS that reuses its connections without libcurl;
 - one combined framework, built without GPL or nonfree parts, checked on the iPhone and Apple TV
   simulators before every release.
@@ -27,7 +29,7 @@ Every difference from upstream, and how to follow upstream and publish, is in
 With CocoaPods, from the podspec of a release:
 
 ```ruby
-pod 'MPVKit', :podspec => 'https://raw.githubusercontent.com/streamyfin/MPVKit/1.1.1-av1/MPVKit.podspec'
+pod 'MPVKit', :podspec => 'https://raw.githubusercontent.com/streamyfin/MPVKit/1.1.1-av2/MPVKit.podspec'
 ```
 
 iOS and tvOS 15.0 or later, devices and simulators. Then:
