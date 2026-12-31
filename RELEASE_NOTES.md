@@ -11,8 +11,8 @@ and FFmpeg as 1.1.1-av1, with fixes for https servers, anamorphic video and subt
   `tls-ca-file` if your server uses a private authority the device does not trust, or to accept only
   the authorities you choose, public or private: with a CA file, nothing changes. Otherwise, stop
   setting it. A connection the system has not judged after 15 seconds is refused.
-- **Custom headers:** after a redirect, `http-header-fields` stay with the server of the address you
-  open. If a server redirects to another name and needs its headers there, use its final address.
+- **Redirects:** a redirect to another server is followed without your `http-header-fields`, apart
+  from standard ones such as `Range`. If that server needs them, open its final address.
 - **Anamorphic video:** the picture has its real shape. A 720x480 DVD rip flagged 16:9 was drawn
   squashed.
 - **Two subtitle tracks:** `sid` and `secondary-sid` both show. Only one of the two did before.
