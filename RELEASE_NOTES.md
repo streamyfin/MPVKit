@@ -7,8 +7,9 @@ and FFmpeg as 1.1.1-av1, with fixes for https servers, anamorphic video and subt
 
 - **https certificates:** without `tls-ca-file`, iOS and tvOS now judge the certificate of every
   https connection, redirects included. A film redirected to a server with another certificate
-  authority plays. Leave `tls-verify` on and stop setting `tls-ca-file`: with a CA file, nothing
-  changes. A connection the system has not judged after 15 seconds is refused.
+  authority plays. Leave `tls-verify` on and stop setting `tls-ca-file`, unless your server uses a
+  private authority the device does not trust: with a CA file, nothing changes. A connection the
+  system has not judged after 15 seconds is refused.
 - **Custom headers:** `http-header-fields` stay with the host and port of the address you open. A
   redirect to another server, or from https to http, goes on without them. If a server redirects to
   another name and needs its headers there, use its final address. HLS segments on another host
