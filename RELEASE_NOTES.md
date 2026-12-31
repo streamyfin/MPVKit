@@ -17,6 +17,10 @@ and FFmpeg as 1.1.1-av1, with fixes for https servers, anamorphic video and subt
 - **Anamorphic video:** the picture has its real shape. A 720x480 DVD rip flagged 16:9 was drawn
   squashed.
 - **Two subtitle tracks:** `sid` and `secondary-sid` both show. Only one of the two did before.
+- **Subtitles in pause:** a track turned off in pause leaves the picture at once, and a change asked
+  for while the picture is being drawn is no longer lost. Another track inside the file, picked in
+  pause, still shows only once playback resumes.
+- **Software decoded video:** on iPhone and iPad, subtitles also show on yuv420p frames.
 - **Linking:** the framework now needs `Security`. The podspec and the module map name it.
 
 The framework is built with Xcode 27.
