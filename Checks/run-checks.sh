@@ -143,13 +143,29 @@ else
     report FAIL "hls: $SEGMENTS segments over $CONNECTIONS connections (at most $MAX_HLS_CONNECTIONS), $REFUSED refused"
 fi
 
+# A redirect to another port is followed without that header: the server there refuses it for that reason.
+OTHER_PORT=$(free_port)
+serve "$OTHER_PORT" --require "X-Test: 1"
+FIRST_PORT=$(free_port)
+serve "$FIRST_PORT" --require "X-Test: 1" --redirect "http://127.0.0.1:$OTHER_PORT"
+check redirect play "http://127.0.0.1:$FIRST_PORT/main0.ts" "http-header-fields=X-Test: 1"
+read -r ASKED REFUSED FIRST_REFUSED < <(curl -s "http://127.0.0.1:$OTHER_PORT/__stats" "http://127.0.0.1:$FIRST_PORT/__stats" |
+    python3 -I -c 'import json, sys; o, f = map(json.loads, sys.stdin.read().replace("}{", "}\n{").splitlines()); print(o["requests"], o["refused"], f["refused"])')
+if [ "$ASKED" -gt 0 ] && [ "$REFUSED" -eq "$ASKED" ] && [ "$FIRST_REFUSED" -eq 0 ]; then
+    report ok "redirect: the header stays with its server ($ASKED requests without it on the other port)"
+else
+    report FAIL "redirect: $ASKED requests on the other port, $REFUSED without the header, $FIRST_REFUSED refused by the first server"
+    show_log redirect
+fi
+
 # 4. The same playlist from a local path.
 check local play "$HERE/media/hls/main.m3u8"
 result local "local: "
 
-# 5. HTTPS with certificate verification on: played with the authority, refused without it.
+# 5. HTTPS with certificate verification on: played with the authority, refused without it, and played
+#    again without a CA file once the simulator trusts the authority (it is only valid for a day).
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=mpvkit-check" \
-    -addext "subjectAltName=IP:127.0.0.1" -keyout "$WORK/key.pem" -out "$WORK/cert.pem" 2>/dev/null
+    -addext "subjectAltName=IP:127.0.0.1" -addext "extendedKeyUsage=serverAuth" -keyout "$WORK/key.pem" -out "$WORK/cert.pem" 2>/dev/null
 cat "$WORK/cert.pem" "$WORK/key.pem" >"$WORK/server.pem"
 TLS_PORT=$(free_port)
 serve "$TLS_PORT" --tls "$WORK/server.pem"
@@ -165,9 +181,19 @@ else
     report FAIL "https without the authority: no result (exit status $CHECK_STATUS)"
     show_log https-untrusted
 fi
+xcrun simctl keychain "$UDID" add-root-cert "$WORK/cert.pem"
+check https-system play "https://127.0.0.1:$TLS_PORT/main.m3u8" tls-verify=yes
+result https-system "https with an authority the system trusts: "
 
 # 6. Audio session: mpv's audiounit output keeps the category, policy and mode the host set.
 check session session "$HERE/media/tone.flac"
 result session "session: "
+
+# 7. Subtitles composited into the frames, on the path iPhones use. The clip decodes to yuv420p, which
+# Core Image cannot read; nv12 is the format it can, so that one shows the redraw alone.
+check overlay overlay "$HERE/media/hls/main.m3u8" "$HERE/media/overlay.srt"
+result overlay "overlay: "
+check overlay-nv12 overlay "$HERE/media/hls/main.m3u8" "$HERE/media/overlay.srt" vf=format=nv12
+result overlay-nv12 "overlay from nv12: "
 
 [ "$FAILURES" -eq 0 ]
