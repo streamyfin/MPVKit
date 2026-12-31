@@ -70,7 +70,7 @@ index c9cde30478..64484b1b71 100644
  
 diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
 new file mode 100644
-index 0000000000..8155d7a0e8
+index 0000000000..7919faeaa2
 --- /dev/null
 +++ b/video/out/vo_avfoundation.m
 @@ -0,0 +1,1281 @@
@@ -158,9 +158,6 @@ index 0000000000..8155d7a0e8
 +    
 +    // Frame counter for periodic maintenance
 +    int frame_count;
-+    
-+    // Track if OSD callback was invoked this frame
-+    bool osd_callback_invoked;
 +    
 +    // Display resolution for scaling subtitles (0 = no upscaling)
 +    int display_height;
@@ -275,6 +272,34 @@ index 0000000000..8155d7a0e8
 +    }
 +}
 +
++// Tell the display layer the shape of one pixel. Anamorphic sources (a 720x480
++// DVD rip flagged 16:9, for one) store non-square pixels. AVSampleBufferDisplayLayer
++// reads this attachment and stretches the frame to its display aspect, which keeps
++// fit, fill and picture in picture right. Without it the layer draws the stored size.
++static void set_pixel_aspect(CVPixelBufferRef buf, const struct mp_image *mpi)
++{
++    int p_w = mpi->params.p_w;
++    int p_h = mpi->params.p_h;
++    if (!buf || p_w <= 0 || p_h <= 0 || p_w == p_h)
++        return;
++
++    CFNumberRef h = CFNumberCreate(NULL, kCFNumberIntType, &p_w);
++    CFNumberRef v = CFNumberCreate(NULL, kCFNumberIntType, &p_h);
++    const void *keys[] = {kCVImageBufferPixelAspectRatioHorizontalSpacingKey,
++                          kCVImageBufferPixelAspectRatioVerticalSpacingKey};
++    const void *values[] = {h, v};
++    CFDictionaryRef par = CFDictionaryCreate(NULL, keys, values, 2,
++                                             &kCFTypeDictionaryKeyCallBacks,
++                                             &kCFTypeDictionaryValueCallBacks);
++    CFRelease(h);
++    CFRelease(v);
++    if (par) {
++        CVBufferSetAttachment(buf, kCVImageBufferPixelAspectRatioKey, par,
++                              kCVAttachmentMode_ShouldPropagate);
++        CFRelease(par);
++    }
++}
++
 +// Map mpv image format to CVPixelBuffer format
 +static OSType get_cv_pixel_format(int imgfmt)
 +{
@@ -379,22 +404,25 @@ index 0000000000..8155d7a0e8
 +
 +// Calculate tight bounding box around all subtitle parts
 +// Returns rect in CoreGraphics coordinates (origin at bottom-left)
-+static CGRect calculate_subtitle_bounds(struct sub_bitmaps *imgs, int frame_w, int frame_h)
++static CGRect calculate_subtitle_bounds(struct sub_bitmap_list *list, int frame_w, int frame_h)
 +{
-+    if (!imgs || imgs->num_parts == 0)
++    if (!list || list->num_items == 0)
 +        return CGRectZero;
 +    
 +    int minX = INT_MAX, minY = INT_MAX, maxX = 0, maxY = 0;
 +    
-+    for (int i = 0; i < imgs->num_parts; i++) {
-+        struct sub_bitmap *sb = &imgs->parts[i];
-+        if (!sb->bitmap || sb->w <= 0 || sb->h <= 0)
-+            continue;
-+        
-+        minX = MPMIN(minX, sb->x);
-+        minY = MPMIN(minY, sb->y);
-+        maxX = MPMAX(maxX, sb->x + sb->dw);
-+        maxY = MPMAX(maxY, sb->y + sb->dh);
++    for (int n = 0; n < list->num_items; n++) {
++        struct sub_bitmaps *imgs = list->items[n];
++        for (int i = 0; i < imgs->num_parts; i++) {
++            struct sub_bitmap *sb = &imgs->parts[i];
++            if (!sb->bitmap || sb->w <= 0 || sb->h <= 0)
++                continue;
++
++            minX = MPMIN(minX, sb->x);
++            minY = MPMIN(minY, sb->y);
++            maxX = MPMAX(maxX, sb->x + sb->dw);
++            maxY = MPMAX(maxY, sb->y + sb->dh);
++        }
 +    }
 +    
 +    if (minX >= maxX || minY >= maxY)
@@ -416,11 +444,11 @@ index 0000000000..8155d7a0e8
 +// Render subtitle bitmap to CGImage
 +// In composite mode: uses dirty rect optimization (smaller buffer, positioned in composite_frame)
 +// In CALayer mode: renders full frame (CALayer displays as overlay)
-+static CGImageRef render_subtitle_image(struct vo *vo, struct sub_bitmaps *imgs)
++static CGImageRef render_subtitle_image(struct vo *vo, struct sub_bitmap_list *list)
 +{
 +    struct priv *p = vo->priv;
 +    
-+    if (!imgs || imgs->num_parts == 0)
++    if (!list || list->num_items == 0)
 +        return NULL;
 +    
 +    int frame_w = p->osd_w;
@@ -439,7 +467,7 @@ index 0000000000..8155d7a0e8
 +    if (p->composite_osd) {
 +        // Composite mode: use dirty rect optimization
 +        // Only allocates memory for the subtitle bounding box, not full frame
-+        CGRect bounds = calculate_subtitle_bounds(imgs, frame_w, frame_h);
++        CGRect bounds = calculate_subtitle_bounds(list, frame_w, frame_h);
 +        if (CGRectIsEmpty(bounds)) {
 +            CGColorSpaceRelease(colorSpace);
 +            return NULL;
@@ -502,62 +530,66 @@ index 0000000000..8155d7a0e8
 +    CGContextClearRect(context, CGRectMake(0, 0, subW, subH));
 +    
 +    // Create colorspace once for all BGRA parts
-+    CGColorSpaceRef partColorSpace = (imgs->format == SUBBITMAP_BGRA) 
-+        ? CGColorSpaceCreateDeviceRGB() : NULL;
-+    
-+    for (int i = 0; i < imgs->num_parts; i++) {
-+        struct sub_bitmap *sb = &imgs->parts[i];
++    CGColorSpaceRef partColorSpace = CGColorSpaceCreateDeviceRGB();
++
++    // osd_render returns separate objects for primary, secondary and other OSD.
++    // Draw all of them in list order into the same union-bounds surface.
++    for (int n = 0; n < list->num_items; n++) {
++        struct sub_bitmaps *imgs = list->items[n];
++        for (int i = 0; i < imgs->num_parts; i++) {
++            struct sub_bitmap *sb = &imgs->parts[i];
 +        
-+        if (!sb->bitmap || sb->w <= 0 || sb->h <= 0)
-+            continue;
++            if (!sb->bitmap || sb->w <= 0 || sb->h <= 0)
++                continue;
 +        
-+        CGDataProviderRef provider = CGDataProviderCreateWithData(
-+            NULL, sb->bitmap, sb->stride * sb->h, NULL);
-+        
-+        if (!provider)
-+            continue;
-+        
-+        // Calculate position relative to bounding box (not full frame)
-+        // sb->x, sb->y are in mpv coords (origin top-left)
-+        int relX = sb->x - offsetX;
-+        int relY = sb->y - offsetY_mpv;
-+        
-+        // Convert to CG coords (origin bottom-left of bounding box)
-+        CGRect destRect = CGRectMake(relX, subH - relY - sb->dh, sb->dw, sb->dh);
-+        
-+        if (imgs->format == SUBBITMAP_BGRA) {
-+            CGImageRef partImage = CGImageCreate(
-+                sb->w, sb->h, 8, 32, sb->stride, partColorSpace,
-+                kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little,
-+                provider, NULL, false, kCGRenderingIntentDefault);
++            CGDataProviderRef provider = CGDataProviderCreateWithData(
++                NULL, sb->bitmap, sb->stride * sb->h, NULL);
++
++            if (!provider)
++                continue;
++
++            // Calculate position relative to bounding box (not full frame)
++            // sb->x, sb->y are in mpv coords (origin top-left)
++            int relX = sb->x - offsetX;
++            int relY = sb->y - offsetY_mpv;
++
++            // Convert to CG coords (origin bottom-left of bounding box)
++            CGRect destRect = CGRectMake(relX, subH - relY - sb->dh, sb->dw, sb->dh);
++
++            if (imgs->format == SUBBITMAP_BGRA) {
++                CGImageRef partImage = CGImageCreate(
++                    sb->w, sb->h, 8, 32, sb->stride, partColorSpace,
++                    kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little,
++                    provider, NULL, false, kCGRenderingIntentDefault);
 +            
-+            if (partImage) {
-+                CGContextDrawImage(context, destRect, partImage);
-+                CGImageRelease(partImage);
-+            }
-+        } else if (imgs->format == SUBBITMAP_LIBASS) {
-+            CGFloat decode[] = {1, 0};
-+            CGImageRef mask = CGImageMaskCreate(
-+                sb->w, sb->h, 8, 8, sb->stride, provider, decode, false);
++                if (partImage) {
++                    CGContextDrawImage(context, destRect, partImage);
++                    CGImageRelease(partImage);
++                }
++            } else if (imgs->format == SUBBITMAP_LIBASS) {
++                CGFloat decode[] = {1, 0};
++                CGImageRef mask = CGImageMaskCreate(
++                    sb->w, sb->h, 8, 8, sb->stride, provider, decode, false);
 +            
-+            if (mask) {
-+                CGContextSaveGState(context);
-+                CGContextClipToMask(context, destRect, mask);
++                if (mask) {
++                    CGContextSaveGState(context);
++                    CGContextClipToMask(context, destRect, mask);
 +                
-+                uint32_t c = sb->libass.color;
-+                float r = ((c >> 24) & 0xFF) / 255.0f;
-+                float g = ((c >> 16) & 0xFF) / 255.0f;
-+                float b = ((c >> 8) & 0xFF) / 255.0f;
-+                float a = 1.0f - ((c >> 0) & 0xFF) / 255.0f;
++                    uint32_t c = sb->libass.color;
++                    float r = ((c >> 24) & 0xFF) / 255.0f;
++                    float g = ((c >> 16) & 0xFF) / 255.0f;
++                    float b = ((c >> 8) & 0xFF) / 255.0f;
++                    float a = 1.0f - ((c >> 0) & 0xFF) / 255.0f;
 +                
-+                CGContextSetRGBFillColor(context, r, g, b, a);
-+                CGContextFillRect(context, destRect);
-+                CGContextRestoreGState(context);
-+                CGImageRelease(mask);
++                    CGContextSetRGBFillColor(context, r, g, b, a);
++                    CGContextFillRect(context, destRect);
++                    CGContextRestoreGState(context);
++                    CGImageRelease(mask);
++                }
 +            }
++        
++            CGDataProviderRelease(provider);
 +        }
-+        
-+        CGDataProviderRelease(provider);
 +    }
 +    
 +    // (debug indicator removed)
@@ -574,50 +606,30 @@ index 0000000000..8155d7a0e8
 +    return result;
 +}
 +
-+// Callback for osd_draw - renders subtitle bitmaps
-+static void draw_osd_cb(void *ctx, struct sub_bitmaps *imgs)
++static void clear_subtitle_state(struct vo *vo);
++
++// Publish one complete OSD image, never one image per subtitle object.
++static void update_osd_image(struct vo *vo, struct sub_bitmap_list *list)
 +{
-+    struct vo *vo = ctx;
 +    struct priv *p = vo->priv;
-+    
-+    // Mark that callback was invoked this frame
-+    p->osd_callback_invoked = true;
-+    
-+    // Clear subtitles when there are none
-+    if (!imgs || imgs->num_parts == 0) {
-+        if (p->has_subtitle) {
-+            p->has_subtitle = false;
-+            p->osd_change_id = 0;  // Reset change_id so next subtitle renders
-+            if (p->composite_osd) {
-+                if (p->cachedSubtitleImage) {
-+                    CGImageRelease(p->cachedSubtitleImage);
-+                    p->cachedSubtitleImage = NULL;
-+                }
-+                if (p->cachedSubtitleCIImage) {
-+                    CFRelease(p->cachedSubtitleCIImage);
-+                    p->cachedSubtitleCIImage = NULL;
-+                }
-+            } else {
-+                dispatch_async(dispatch_get_main_queue(), ^{
-+                    [CATransaction begin];
-+                    [CATransaction setDisableActions:YES];
-+                    p->osdLayer.contents = nil;
-+                    [CATransaction commit];
-+                });
-+            }
-+        }
++
++    if (!list || list->num_items == 0) {
++        if (p->has_subtitle)
++            clear_subtitle_state(vo);
 +        return;
 +    }
-+    
++
 +    // Always redraw to reflect live changes (e.g. scaling) even when paused.
-+    // Disable change_id-based caching per request to ensure immediate updates.
-+    p->osd_change_id = imgs->change_id;
-+    p->has_subtitle = true;
-+    
-+    CGImageRef subtitleImage = render_subtitle_image(vo, imgs);
-+    if (!subtitleImage)
++    CGImageRef subtitleImage = render_subtitle_image(vo, list);
++    if (!subtitleImage) {
++        // A failed render can leave the old image paired with new bounds.
++        clear_subtitle_state(vo);
 +        return;
-+    
++    }
++
++    p->osd_change_id = list->change_id;
++    p->has_subtitle = true;
++
 +    if (p->composite_osd) {
 +        // Compositing mode: cache the image for use in draw_frame
 +        if (p->cachedSubtitleImage)
@@ -690,10 +702,17 @@ index 0000000000..8155d7a0e8
 +    p->osd_w = render_w;
 +    p->osd_h = render_h;
 +    
++    // The display layer stretches a composited frame to its display aspect, text
++    // included, so draw the text squeezed by the same ratio. The overlay layer is
++    // never stretched and keeps square pixels.
++    double display_par = 1.0;
++    if (p->composite_osd && vo->params->p_w > 0 && vo->params->p_h > 0)
++        display_par = vo->params->p_h / (double)vo->params->p_w;
++    
 +    struct mp_osd_res osd_res = {
 +        .w = render_w,
 +        .h = render_h,
-+        .display_par = 1.0,
++        .display_par = display_par,
 +    };
 +    
 +    static const bool formats[SUBBITMAP_COUNT] = {
@@ -701,34 +720,9 @@ index 0000000000..8155d7a0e8
 +        [SUBBITMAP_LIBASS] = true,
 +    };
 +    
-+    // Reset flag before calling osd_draw
-+    p->osd_callback_invoked = false;
-+    
-+    osd_draw(vo->osd, osd_res, pts, 0, formats, draw_osd_cb, vo);
-+    
-+    // If callback wasn't invoked, there are no subtitles for this PTS
-+    // Clear any cached subtitle state
-+    if (!p->osd_callback_invoked && p->has_subtitle) {
-+        p->has_subtitle = false;
-+        p->osd_change_id = 0;
-+        if (p->composite_osd) {
-+            if (p->cachedSubtitleImage) {
-+                CGImageRelease(p->cachedSubtitleImage);
-+                p->cachedSubtitleImage = NULL;
-+            }
-+            if (p->cachedSubtitleCIImage) {
-+                CFRelease(p->cachedSubtitleCIImage);
-+                p->cachedSubtitleCIImage = NULL;
-+            }
-+        } else if (p->osdLayer) {
-+            dispatch_async(dispatch_get_main_queue(), ^{
-+                [CATransaction begin];
-+                [CATransaction setDisableActions:YES];
-+                p->osdLayer.contents = nil;
-+                [CATransaction commit];
-+            });
-+        }
-+    }
++    struct sub_bitmap_list *list = osd_render(vo->osd, osd_res, pts, 0, formats);
++    update_osd_image(vo, list);
++    talloc_free(list);
 +}
 +
 +// Composite subtitle onto video frame using Core Image (GPU) - HDR compatible
@@ -1088,6 +1082,7 @@ index 0000000000..8155d7a0e8
 +
 +        CMSampleBufferRef buf = NULL;
 +        CMFormatDescriptionRef format = NULL;
++        set_pixel_aspect(finalBuffer, mpi);
 +        OSStatus err = CMVideoFormatDescriptionCreateForImageBuffer(NULL, finalBuffer, &format);
 +        if (err != noErr || !format) {
 +            MP_ERR(vo, "Failed to create format description: %d\n", (int)err);
@@ -1151,7 +1146,7 @@ index 0000000000..8155d7a0e8
 +    }
 +}
 +
-+// Helper to clear all subtitle state (called on video change/stop)
++// Clear the published overlay and its geometry, keeping the reusable buffer.
 +static void clear_subtitle_state(struct vo *vo)
 +{
 +    struct priv *p = vo->priv;
@@ -1188,6 +1183,10 @@ index 0000000000..8155d7a0e8
 +    struct priv *p = vo->priv;
 +    
 +    MP_VERBOSE(vo, "reconfig: %dx%d\n", params->w, params->h);
++    
++    // The retained frame belongs to the old configuration. A paused redraw
++    // would draw subtitles for the new pixel aspect onto it.
++    mp_image_unrefp(&p->next_image);
 +    
 +    // Flush the display layer when video configuration changes
 +    // This is critical for PiP: when a new video starts (e.g., autoplay), the old
@@ -1302,6 +1301,7 @@ index 0000000000..8155d7a0e8
 +
 +                    CMFormatDescriptionRef format = NULL;
 +                    CMSampleBufferRef buf = NULL;
++                    set_pixel_aspect(composited, p->next_image);
 +                    OSStatus err = CMVideoFormatDescriptionCreateForImageBuffer(NULL, composited, &format);
 +                    if (err == noErr && format) {
 +                        err = CMSampleBufferCreateReadyWithImageBuffer(NULL, composited, format, &info, &buf);
