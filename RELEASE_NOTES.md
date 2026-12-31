@@ -10,10 +10,12 @@ and FFmpeg as 1.1.1-av1, with fixes for https servers, anamorphic video and subt
   authority plays. Leave `tls-verify` on and stop setting `tls-ca-file`, unless your server uses a
   private authority the device does not trust: with a CA file, nothing changes. A connection the
   system has not judged after 15 seconds is refused.
-- **Custom headers:** `http-header-fields` stay with the host and port of the address you open. A
-  redirect to another server, or from https to http, goes on without them. If a server redirects to
-  another name and needs its headers there, use its final address. HLS segments on another host
-  still get them.
+- **Custom headers:** `http-header-fields` stay with the host and port of the address you open. The
+  same host moving from http to https on the default ports keeps them. A redirect to another server,
+  or from https to http, goes on without them, except `Accept`, `Accept-Encoding`, `Content-Length`,
+  `Content-Type` and `Range`, which the request depends on: put no secret in those. If a server
+  redirects to another name and needs its headers there, use its final address. HLS segments on
+  another host still get them.
 - **Anamorphic video:** the picture has its real shape. A 720x480 DVD rip flagged 16:9 was drawn
   squashed.
 - **Two subtitle tracks:** `sid` and `secondary-sid` both show. Only one of the two did before.
