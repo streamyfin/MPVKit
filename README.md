@@ -16,8 +16,7 @@ adds:
 - audio outputs that leave an audio session the app configured as it is, and fall back to stereo
   on routes whose channel layout mpv cannot use;
 - https certificates judged by iOS and tvOS when `tls-verify` is on, mpv's default, and no CA file
-  is set, and custom headers that stay with their server after a redirect, except on HLS segments,
-  which still get them on another host;
+  is set, and custom headers that stay with the server of the address you open after a redirect;
 - HLS that reuses its connections without libcurl;
 - one combined framework, built without GPL or nonfree parts, checked on the iPhone and Apple TV
   simulators before every release.
